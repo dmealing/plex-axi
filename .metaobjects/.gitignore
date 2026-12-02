@@ -1,0 +1,2 @@
+.gen-state/*
+!.gen-state/.hashes/
