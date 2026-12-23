@@ -1,40 +1,18 @@
-# Local CI — the heavy validation matrix, on the maintainer's self-hosted runner.
+# The full validation matrix, on GitHub-hosted `ubuntu-latest` runners.
 #
-# SECURITY (public repository + self-hosted runner): this workflow must NEVER
-# gain a `pull_request` trigger. The runner is the maintainer's own workstation,
-# and a job on it executes repository code as a real user with that user's files
-# and network. Every trigger below is reachable only by someone who already has
-# write access — a push to `main`, the schedule, or a manual dispatch — so
-# fork-submitted code cannot reach the machine. `pull_request` would hand any
-# contributor on the internet code execution on it, in one line and with no
-# other visible symptom. Add coverage for pull requests in `hygiene.yml`, which
-# is GitHub-hosted, or not at all.
+# It runs on every pull request, on `main`, nightly and on demand. The `ci` job
+# at the bottom aggregates the others, so branch protection can require that one
+# check rather than a list that changes with the matrix.
 #
-# WHERE VALIDATION ACTUALLY HAPPENS: every change here goes through the local
-# no-mistakes gate — review, tests, lint, docs — before a PR is ever opened.
-# GitHub-hosted CI is not the primary quality signal for this repository and
-# should not be treated as one, which is why a pull request shows a single cheap
-# check (the leak scan, the one gate that must run before a human reads a diff)
-# rather than a matrix. This workflow is the full matrix; it runs on `main`,
-# nightly, and on demand.
-#
-# The reasoning above is carried across from the sibling AXI project, where the
-# arrangement this replaced triggered on both `push: branches: ["**"]` and
-# `pull_request`, so every PR branch ran the whole matrix twice against identical
-# commits: one copy went green while its twin sat queued for over an hour,
-# leaving the PR permanently "unstable".
-#
-# Every check is a section of `scripts/ci-local.sh`, which the no-mistakes gate
-# also runs; each job here only schedules one section on the runner. GitHub
-# Actions is currently disabled on this repository, so today the script and the
-# gate are the only things that run these checks.
-name: ci (self-hosted)
+# Every check is a section of `scripts/ci-local.sh`, which the local no-mistakes
+# gate also runs; each job here only schedules one section.
+name: ci
 
 on:
   push:
     branches: [main]
-  # Nightly. Deliberately not 08:17 or 09:41 UTC: sibling projects' self-hosted
-  # workflows hold those slots on the same workstation.
+  pull_request:
+  # Nightly.
   schedule:
     - cron: '23 10 * * *'
   workflow_dispatch:
@@ -44,18 +22,16 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   leakcheck:
     name: leak check
-    runs-on: [self-hosted, linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
-          # The workspace on a self-hosted runner outlives the job; do not leave
-          # a credential behind in its .git/config.
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -74,9 +50,13 @@ jobs:
   # body is what release-please reads whenever it names the commit-override
   # marker. An edit made a week later would otherwise change what the next
   # release contains with nothing having run in between.
+  # Not on a pull request: there it would audit a synthetic merge commit or
+  # branch commits that a squash discards. `hygiene.yml` checks what a merge
+  # would hand release-please.
   commits:
     name: commit messages are readable
-    runs-on: [self-hosted, linux]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
@@ -99,18 +79,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: scripts/ci-local.sh --only commits
 
-  # EVERY job that needs third-party packages installs into a fresh `.venv` and
-  # calls the tools by path out of it. That is not ceremony. This runner runs as
-  # the maintainer's own user, so `~/.local/lib/python3.X/site-packages` and
-  # `~/.local/bin` are on the interpreter's path and ahead of it on `PATH` — a
-  # bare `pytest`, `ruff` or `plex-axi` resolves to whatever the maintainer
-  # happens to have installed, against `/usr/bin/python3.X` rather than the
-  # interpreter this job set up. A venv excludes the user site by construction,
-  # so a job sees only what it just installed. `--clear` because the workspace
-  # is reused between jobs.
+  # Jobs that need third-party packages install into a fresh `.venv` and call
+  # the tools by path out of it, the same shape `scripts/dev-setup.sh` builds.
   lint:
     name: lint
-    runs-on: [self-hosted, linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -126,7 +99,7 @@ jobs:
 
   test:
     name: test (py${{ matrix.python-version }})
-    runs-on: [self-hosted, linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -158,7 +131,7 @@ jobs:
 
   skill:
     name: skill is current
-    runs-on: [self-hosted, linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -177,7 +150,7 @@ jobs:
 
   model:
     name: model is current
-    runs-on: [self-hosted, linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -192,21 +165,23 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: scripts/ci-local.sh --only model
 
-  # Nothing watches a workflow that runs on main and overnight, so a failure has
-  # to come and find someone.
-  notify:
+  # The one check to require on `main`. `always()` so that a failed or cancelled
+  # job fails this one instead of leaving it skipped, which would count as a
+  # pass. `skipped` is accepted: `commits` does not run on a pull request.
+  ci:
+    name: ci
     needs: [leakcheck, commits, lint, test, skill, model]
-    if: always() && contains(needs.*.result, 'failure')
-    runs-on: [self-hosted, linux]
+    if: always()
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - env:
-          # env-indirection: a commit message is untrusted text and must never be
-          # interpolated with ${{ }} directly into a script body.
-          HEAD_MSG: ${{ github.event.head_commit.message }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
-          notify-send -u critical "ci FAILED: plex-axi" \
-            "$(printf '%s' "$HEAD_MSG" | head -n1)
-          $RUN_URL" || echo "notify-send unavailable; GitHub email still fires"
+          echo "job results: $RESULTS"
+          for result in $RESULTS; do
+            case $result in
+              success | skipped) ;;
+              *) exit 1 ;;
+            esac
+          done
