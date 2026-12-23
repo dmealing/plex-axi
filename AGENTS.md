@@ -164,7 +164,7 @@ re-run the scanner *after* formatting, not before. This has already bitten once.
 
 ## Architecture
 
-- `axi_toolkit.toon` — a strict TOON encoder (spec v4.1), and no longer in this repository: the
+- `axi_toolkit.toon` — a strict TOON encoder (spec v4.4), and no longer in this repository: the
   shared package's copy is the only one. Encoding
   happens **only** at the output boundary; command modules return plain JSON-shaped dicts. Do not
   loosen it to make output prettier. The encoder's behaviour is stated in the shared package's own

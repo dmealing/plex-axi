@@ -35,7 +35,7 @@ encode = output.encode
 
 #: Total encode cases published by the vendored spec version. Enforcing the
 #: number is what makes the score a test result instead of a claim in a report.
-CASE_COUNT = 179
+CASE_COUNT = 160
 
 
 def test_the_output_boundary_encodes_with_the_shared_encoder():
