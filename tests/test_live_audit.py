@@ -773,9 +773,13 @@ def test_b15_recently_added_tracks_now_say_when(server, cli_run):
     """
     result = cli_run("recent", "--type", "track")
     assert result.code == 0
-    assert result.line("added:") == "added: 2021-05-02 back to 2020-09-13"
     dated = cli_run("recent", "--type", "track", "--fields", "key,added")
     assert dated.line("tracks[").startswith("tracks[6]{key,added}")
+    # Dates render in the machine's time zone, so the span is held to the rows'
+    # own dates rather than to literals.
+    dates = re.findall(r"^\s+\d+,\W?(\d{4}-\d{2}-\d{2})", dated.out, re.MULTILINE)
+    assert len(dates) == 6
+    assert result.line("added:") == f"added: {max(dates)} back to {min(dates)}"
 
 
 # ============================================================================
