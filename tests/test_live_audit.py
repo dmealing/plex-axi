@@ -22,6 +22,7 @@ from __future__ import annotations
 import ast
 import itertools
 import re
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -773,9 +774,13 @@ def test_b15_recently_added_tracks_now_say_when(server, cli_run):
     """
     result = cli_run("recent", "--type", "track")
     assert result.code == 0
-    assert result.line("added:") == "added: 2021-05-02 back to 2020-09-13"
     dated = cli_run("recent", "--type", "track", "--fields", "key,added")
     assert dated.line("tracks[").startswith("tracks[6]{key,added}")
+    stamps = [row["addedAt"] for row in server.tables.tracks]
+    newest, oldest = (
+        datetime.fromtimestamp(stamp).strftime("%Y-%m-%d") for stamp in (max(stamps), min(stamps))
+    )
+    assert result.line("added:") == f"added: {newest} back to {oldest}"
 
 
 # ============================================================================

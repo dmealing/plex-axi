@@ -164,7 +164,7 @@ re-run the scanner *after* formatting, not before. This has already bitten once.
 
 ## Architecture
 
-- `axi_toolkit.toon` — a strict TOON encoder (spec v4.1), and no longer in this repository: the
+- `axi_toolkit.toon` — a strict TOON encoder (spec v4.4), and no longer in this repository: the
   shared package's copy is the only one. Encoding
   happens **only** at the output boundary; command modules return plain JSON-shaped dicts. Do not
   loosen it to make output prettier. The encoder's behaviour is stated in the shared package's own
@@ -1351,47 +1351,23 @@ none of them; a drive-by GitHub reader wants exactly those three facts before sc
 
 ## Continuous integration
 
-Three workflows, split by where the work is cheap:
+Three workflows, all on GitHub-hosted `ubuntu-latest`:
 
-- **`.github/workflows/ci.yml`** — the heavy matrix (leak scan, lint, `pytest` on 3.10 through 3.14,
-  the generated-skill check) on the maintainer's self-hosted runner. Triggers: push to `main`, a
-  nightly `schedule`, and `workflow_dispatch`. Never pull requests. Each job runs one section of
-  `scripts/ci-local.sh`. GitHub Actions is disabled on this repository, so today those checks run
-  only through that script, which the no-mistakes gate runs on every change (`.no-mistakes.yaml`).
+- **`.github/workflows/ci.yml`** — the matrix (leak scan, lint, `pytest` on 3.10 through 3.14,
+  the generated-skill and generated-model checks) on pull requests, pushes to `main`, a nightly
+  `schedule` and `workflow_dispatch`. Each check job runs one section of `scripts/ci-local.sh`,
+  which the no-mistakes gate also runs (`.no-mistakes.yaml`). The `ci` job aggregates them and is
+  the one check to require on `main`. The `commits` job is skipped on pull requests, where
+  `hygiene.yml` checks what a merge would hand release-please.
 - **`.github/workflows/hygiene.yml`** — the leak scan and the pull-request-body check, on
-  `ubuntu-latest`, on `pull_request` (including `edited`). It scans the tracked tree *and* the pull
-  request's own title and body. Exactly one GitHub-hosted job per PR, and it takes seconds; the two
-  steps that read the pull request are the one deliberate exception to keeping this workflow thin,
-  and the reasons for them are under "There are three surfaces" above and "Releasing" below.
-- **`.github/workflows/release.yml`** — written for GitHub-hosted publishing, but Actions is disabled
-  here, so it does not run: releases are published locally with a token.
+  `pull_request` (including `edited`). It scans the tracked tree *and* the pull request's own
+  title and body; the reasons are under "There are three surfaces" above and "Releasing" below.
+  It stays one job of a few seconds: editing a body re-runs only this.
+- **`.github/workflows/release.yml`** — release-please and publishing, on pushes to `main`.
 
-**`ci.yml` must never gain a `pull_request` trigger.** This repository is public and the runner is
-the maintainer's own workstation. Every trigger it has requires write access, so fork-submitted code
-cannot reach the machine; `pull_request` would hand any contributor on the internet code execution on
-it, in one line, with no other visible symptom. The reasoning is repeated at the top of the file so
-it survives someone later "helpfully" adding PR coverage.
-
-**A thin PR check is the design, not an oversight.** Every change goes through the local no-mistakes
-gate — review, tests, lint, docs — before a PR is opened, so GitHub-hosted CI is not the primary
-quality signal here. Do not add jobs to `hygiene.yml` to make pull requests look better covered.
-
-**A self-hosted runner runs as a real user, and that user's `~/.local` is on every job's path.** A
-bare `pytest`, `ruff` or `plex-axi` would therefore run the maintainer's copy against whatever
-checkout it points at. Every job that needs third-party packages does
-`python -m venv --clear .venv` and calls tools as `.venv/bin/<tool>`; a venv sets
-`ENABLE_USER_SITE = False`, so the leak cannot happen. Do not "simplify" these back to bare names.
-
-The documented developer setup is the same shape for the same reason, and `scripts/dev-setup.sh` is
-where it lives — see "Build, test, lint". The workflows were right about this before the docs were,
-which is why the script matches them rather than the other way round; `--clear` is the one
-divergence, and it belongs here only because this workspace is reused between jobs.
-
-Checkouts on the self-hosted runner pass `persist-credentials: false`: that workspace outlives the
-job, and a token left behind in its `.git/config` would outlive it too.
-
-The nightly cron deliberately avoids 08:17 and 09:41 UTC, which sibling projects' self-hosted
-workflows hold on the same workstation.
+Jobs that need third-party packages do `python -m venv --clear .venv` and call tools as
+`.venv/bin/<tool>`, the same shape `scripts/dev-setup.sh` builds — see "Build, test, lint".
+Checkouts in `ci.yml` pass `persist-credentials: false`.
 
 ## Releasing
 
@@ -1504,15 +1480,13 @@ A change that makes one of those fail is a regression in the guard, not a discov
   line says — and `ci.yml` calls it nightly, so an allowance that has outlived its cause surfaces
   without waiting for a merge; `ci.yml` also installs `node` in the `test` job so the agreement
   between the engines is enforced rather than skipped, which a local run does only where `node` is
-  on `PATH`. With Actions disabled the nightly runs nowhere, and that matters more than it looks
+  on `PATH`. The nightly matters more than it looks
   now that the audit reads pull request bodies: a body edited a week after the merge changes what
   the next release contains, with nothing else having run in between.
-- `.github/workflows/hygiene.yml` gained a step, which is the one exception to "keep this workflow
-  to the one cheap job". It is not coverage for its own sake: it checks the pull request body, which
-  exists *only* on a pull request, never passes under a hook, and can replace the merged commit
-  message outright. Its trigger list carries `edited` for the same reason. Still one job, still
-  seconds. The leak scan of the same two fields rides the same trigger, for the same reason from the
-  other direction — see "There are three surfaces" above.
+- `.github/workflows/hygiene.yml` checks the pull request body, which exists *only* on a pull
+  request, never passes under a hook, and can replace the merged commit message outright. Its
+  trigger list carries `edited` for the same reason. The leak scan of the same two fields rides the
+  same trigger, for the same reason from the other direction — see "There are three surfaces" above.
 
 The claim that used to sit here — "`hygiene.yml` was deliberately left alone; the release audit
 already covers what a PR-time check would" — was false, and cost the second release. The release
