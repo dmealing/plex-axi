@@ -671,6 +671,8 @@ until this has been run.**
 Every release is recorded in [CHANGELOG.md](CHANGELOG.md), generated from Conventional Commit
 messages by release-please.
 
+Using plex-axi? [Tell us what you're building](https://github.com/dmealing/plex-axi/issues/new), and star the project if it helps you.
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
