@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.2](https://github.com/dmealing/plex-axi/compare/v0.9.1...v0.9.2) (2027-01-02)
+
+
+### Documentation
+
+* ask users what they are building ([#49](https://github.com/dmealing/plex-axi/issues/49)) ([27152b9](https://github.com/dmealing/plex-axi/commit/27152b9f6eaffbb6f7cd2ad6f984466b6a5a41ea))
+
 ## [0.9.1](https://github.com/dmealing/plex-axi/compare/v0.9.0...v0.9.1) (2026-12-02)
 
 
