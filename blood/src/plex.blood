@@ -367,6 +367,29 @@ pub fn Server.query_container(
     )?
 }
 
+const PAGE_SIZE: u64 = 100
+
+pub fn Server.query_all(
+    s: Server,
+    path: str,
+    pairs: Vec<(str, str)>,
+) -> Element needs { http.Client } fails { PlexError } {
+    let all = s.query_container(path, pairs.clone(), 0u64, PAGE_SIZE)?
+    let total = all.total_or_size() ?? 0i64
+    let start = PAGE_SIZE
+    while start < total.to_u64() {
+        let page = s.query_container(path, pairs.clone(), start, PAGE_SIZE)?
+        if page.children.is_empty() {
+            break
+        }
+        for child in move std.mem.take(mut page.children) {
+            all.children.push(move child)
+        }
+        start += PAGE_SIZE
+    }
+    all
+}
+
 // ------------------------------------------------------------------ connect
 
 pub fn connect(

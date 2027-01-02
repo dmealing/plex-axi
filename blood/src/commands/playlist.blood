@@ -115,7 +115,7 @@ priv fn audio_playlists(
     axi_toolkit.redact.Boundary,
 } fails { axi_toolkit.errors.AxiError } {
     let container = try {
-        server.query_container("/playlists", [("playlistType", AUDIO)], 0u64, 100u64)?
+        server.query_all("/playlists", [("playlistType", AUDIO)])?
     } catch {
         err => fail plex_axi.plex.translate(err, "the audio playlists", []),
     }

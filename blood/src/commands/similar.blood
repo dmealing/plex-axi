@@ -162,7 +162,7 @@ pub fn run(
     }
 
     let near_container = try {
-        server.query_container("/library/metadata/$key/nearest", pairs, 0u64, 100u64)?
+        server.query_all("/library/metadata/$key/nearest", pairs)?
     } catch {
         err => fail plex_axi.plex.translate(
             err,

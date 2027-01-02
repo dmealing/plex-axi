@@ -141,7 +141,7 @@ pub fn run(
     )?
     let server = ctx.get_server()?
     let container = try {
-        server.query_container("/status/sessions", [], 0u64, 100u64)?
+        server.query_all("/status/sessions", [])?
     } catch {
         err => fail plex_axi.plex.translate(err, "the active sessions", []),
     }

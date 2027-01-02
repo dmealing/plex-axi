@@ -152,7 +152,7 @@ priv fn unit_seconds(unit: str) -> i64 {
     }
 }
 
-priv fn cutoff_epoch(period: str) -> Option<i64> needs { std.sys.Clock } {
+priv fn cutoff_time(period: str) -> Option<std.time.DateTime> needs { std.sys.Clock } {
     if plex_axi.toolkit.search.is_relative_date(period) {
         let i: u64 = 0
         while i < period.len() && std.text.is_ascii_digit(period.byte(i)) {
@@ -161,12 +161,11 @@ priv fn cutoff_epoch(period: str) -> Option<i64> needs { std.sys.Clock } {
         let cnt: i64 = (try std.num.parse_i64(period[0..i])).ok() ?? 0i64
         let unit = period[i..period.len()]
         let now_s = std.time.wall_ns() / 1_000_000_000i64
-        return .Some(now_s - cnt * unit_seconds(unit))
+        return .Some(plex_axi.music.local_time(now_s - cnt * unit_seconds(unit)))
     }
-    // YYYY-MM-DD at midnight UTC/local
     let rfc = "${period}T00:00:00Z"
     match (try std.time.parse_rfc3339(rfc)).ok() {
-        .Some(ts) => .Some(ts.ns / 1_000_000_000i64),
+        .Some(ts) => .Some(std.time.utc(ts)),
         .None => .None,
     }
 }
@@ -179,14 +178,14 @@ priv fn played_inside(
         .Some(p) => p,
         .None => return 0u64,
     }
-    let cutoff = match cutoff_epoch(period) {
+    let cutoff = match cutoff_time(period) {
         .Some(c) => c,
         .None => return 0u64,
     }
     let inside: u64 = 0
     for item in items {
         if item.attr_i64("lastViewedAt") is .Some(ts) {
-            if ts > 0i64 && ts > cutoff {
+            if ts > 0i64 && plex_axi.music.local_time(ts) > cutoff {
                 inside += 1u64
             }
         }

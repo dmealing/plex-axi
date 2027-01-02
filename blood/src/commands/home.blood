@@ -131,7 +131,7 @@ priv fn recent_rows(
 }
 
 priv fn playing_line(server: plex_axi.plex.Server) -> str needs { http.Client } {
-    let res = try server.query_container("/status/sessions", [], 0u64, 100u64)
+    let res = try server.query_all("/status/sessions", [])
     let el = match res {
         .Ok(e) => move e,
         .Err(_) => return "not reported by this server",

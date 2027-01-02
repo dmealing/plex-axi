@@ -1065,6 +1065,11 @@ pub fn nearest_titles(
 
 // ------------------------------------------------------------------ row builders & dates
 
+pub fn local_time(secs: i64) -> std.time.DateTime needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: secs * 1_000_000_000i64 }
+    (try std.time.local(ts)).ok() ?? std.time.utc(ts) // leakcheck: allow=lan-hostname
+}
+
 pub fn date_only(epoch_opt: Option<str>) -> str needs { std.sys.Clock } {
     let raw = match epoch_opt {
         .Some(s) => s.clone(),
@@ -1081,9 +1086,7 @@ pub fn date_only(epoch_opt: Option<str>) -> str needs { std.sys.Clock } {
     if secs == 0i64 {
         return ""
     }
-    let ts = std.time.Timestamp { ns: secs * 1_000_000_000i64 }
-    let dt = (try std.time.local(ts)).ok() ?? std.time.utc(ts) // leakcheck: allow=lan-hostname
-    std.text.show(dt.date)
+    std.text.show(local_time(secs).date)
 }
 
 pub fn number_val(raw: Option<str>) -> axi_toolkit.toon.Value {

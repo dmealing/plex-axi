@@ -268,28 +268,6 @@ pub struct Pred {
     pub values: Vec<str>
 }
 
-pub enum FilterExpr {
-    Empty
-    Single { pred: Pred }
-    And { children: Vec<FilterExpr> }
-    Or { children: Vec<FilterExpr> }
-}
-
-pub fn artist_or_performer(artist_field: str, values: Vec<str>) -> FilterExpr {
-    let v1: Vec<str> = []
-    let v2: Vec<str> = []
-    for v in values {
-        v1.push(v.clone())
-        v2.push(v.clone())
-    }
-    .Or {
-        children: [
-            .Single { pred: Pred { field: artist_field.clone(), values: move v1 } },
-            .Single { pred: Pred { field: PERFORMER_FIELD, values: move v2 } },
-        ],
-    }
-}
-
 pub fn track_artist(album_artist: str, performer: str) -> str {
     if !performer.is_empty() && performer != album_artist {
         performer.clone()

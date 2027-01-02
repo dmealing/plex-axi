@@ -122,7 +122,6 @@ priv fn global_example(name: str) -> str {
     match name {
         "--timeout" => "plex-axi --timeout 60 <command>",
         "--section" => "plex-axi --section 'Example Music' <command>",
-        "--user" => "plex-axi --user '<plex-username>' <command>",
         _ => "plex-axi --help",
     }
 }
@@ -339,6 +338,8 @@ pub fn parse(
                 } else if index < argv.len() {
                     result.globals_str.insert(move gkey, argv[index].clone())
                     index += 1u64
+                } else if name == "--user" {
+                    result.globals_str.insert(move gkey, "")
                 } else {
                     let upper = std.text.ascii_upper_str(gkey)
                     let ex = global_example(name)
