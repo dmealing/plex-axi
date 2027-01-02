@@ -73,18 +73,18 @@ fails the comparison.
 
 Measured with `blood/scripts/bench.py` (median of 10 runs; peak RSS via `/usr/bin/time -f %M`;
 single standalone binary verified in an empty directory with an empty environment).
-Measured on a busy 32-CPU host (load average `36.73 / 29.11 / 27.38` before,
-`34.53 / 28.89 / 27.32` after):
+Measured on a busy 32-CPU host (load average `24.10 / 27.52 / 30.39` before,
+`22.73 / 27.18 / 30.26` after):
 
 | Metric | Python (`plex-axi`) | Blood (`plex-axi`) |
 | --- | --- | --- |
-| `--help` wall time (median of 10; min–max) | 158.64 ms (145.06–182.62) | 0.62 ms (0.56–1.18) |
-| `search` wall time vs stand-in server (median of 10; min–max) | 144.01 ms (124.14–199.70) | 4.39 ms (3.56–5.40) |
-| Peak RSS (`--help`) | 29.98 MiB | 2.77 MiB |
-| Peak RSS (`search`) | 30.04 MiB | 2.75 MiB |
-| Size on disk | 5.32 MiB runtime packages (58.46 MiB full `.venv`, excl. Python binary) | 1.46 MiB (1,530,992 bytes, single binary) |
+| `--help` wall time (median of 10; min–max) | 85.30 ms (83.51–101.42) | 0.35 ms (0.32–0.57) |
+| `search` wall time vs stand-in server (median of 10; min–max) | 92.99 ms (91.07–100.84) | 1.77 ms (1.56–2.32) |
+| Peak RSS (`--help`) | 29.81 MiB | 2.79 MiB |
+| Peak RSS (`search`) | 29.78 MiB | 2.76 MiB |
+| Size on disk | 5.31 MiB runtime packages (58.41 MiB full `.venv`, excl. Python binary) | 1.48 MiB (1,550,392 bytes, single binary) |
 
-The Python runtime-package total (5,577,809 bytes) sums the installed distributions
+The Python runtime-package total (5,570,675 bytes) sums the installed distributions
 `plex-axi`, `PlexAPI`, `axi-toolkit`, `requests`, `urllib3`, `certifi`,
 `charset-normalizer`, and `idna`, excluding the system Python interpreter.
 
