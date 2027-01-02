@@ -1,0 +1,39 @@
+/// Row column tables matching `src/plex_axi/model/rows.py`.
+namespace plex_axi.model.rows
+
+pub fn available_fields(row: str) -> Vec<str> {
+    match row {
+        "track" => [
+            "key", "media_id", "title", "artist", "track_artist",
+            "album", "year", "rating", "duration", "plays",
+            "skips", "index", "added", "guid",
+        ],
+        "similar" => [
+            "key", "media_id", "title", "artist", "track_artist",
+            "album", "year", "rating", "duration", "plays",
+            "skips", "index", "added", "guid", "distance",
+        ],
+        "album" => [
+            "key", "media_id", "title", "artist", "year",
+            "rating", "added", "guid",
+        ],
+        "artist" => [
+            "key", "media_id", "title", "rating", "added", "guid",
+        ],
+        "playlist" => [
+            "key", "media_id", "title", "smart", "items", "updated",
+        ],
+        _ => [],
+    }
+}
+
+pub fn default_fields(row: str) -> Vec<str> {
+    match row {
+        "track" => ["key", "media_id", "title", "artist"],
+        "similar" => ["distance", "key", "media_id", "title"],
+        "album" => ["key", "media_id", "title", "artist"],
+        "artist" => ["key", "media_id", "title"],
+        "playlist" => ["key", "media_id", "title", "smart"],
+        _ => [],
+    }
+}

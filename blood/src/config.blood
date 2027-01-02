@@ -1,0 +1,73 @@
+/// Connection settings read from the environment via `axi_toolkit.envconfig`.
+namespace plex_axi.config
+
+pub const DEFAULT_TIMEOUT: f64 = 30.0
+pub const DEFAULT_PORT: u16 = 32400u16
+
+pub struct Config {
+    pub base_url: str
+    pub token: str
+    pub timeout: f64 = DEFAULT_TIMEOUT
+}
+
+pub fn credential_spec() -> axi_toolkit.envconfig.CredentialSpec {
+    axi_toolkit.envconfig.CredentialSpec {
+        url_vars: ["PLEX_URL", "PLEX_SERVER", "PLEX_BASEURL"],
+        token_vars: ["PLEX_TOKEN", "PLEX_API_TOKEN"],
+        setup: [
+            axi_toolkit.errors.Recovery.set_env("PLEX_URL", "your server's local address")
+                .with_example("export PLEX_URL=http://plex.example.com:32400"),
+            axi_toolkit.errors.Recovery.set_env("PLEX_TOKEN", "a Plex access token")
+                .with_reference("https://support.plex.tv/articles/204059436"),
+        ],
+        verify: .Some(
+            axi_toolkit.errors.Recovery.run(["doctor"])
+                .with_purpose("to verify the connection once both are set"),
+        ),
+        token_recovery: [
+            axi_toolkit.errors.Recovery.raw_note(
+                "A Plex token is a single unbroken string; check for a line break",
+            ),
+            axi_toolkit.errors.Recovery.raw_note(
+                "If it was read from a file, strip the trailing newline, e.g. PLEX_TOKEN=$(tr -d '\\n' < token.txt)",
+            ),
+        ],
+        default_scheme: .Http,
+        default_port: .Some(DEFAULT_PORT),
+        strip_path_suffix: "",
+        default_timeout: DEFAULT_TIMEOUT,
+    }
+}
+
+pub fn load(
+    timeout: Option<f64>,
+) -> Config needs { std.sys.Env, axi_toolkit.redact.Boundary } fails { axi_toolkit.errors.AxiError } {
+    let creds = axi_toolkit.envconfig.load(credential_spec(), timeout)?
+    Config {
+        base_url: move creds.base_url,
+        token: move creds.token,
+        timeout: creds.timeout,
+    }
+}
+
+pub fn missing_env_vars() -> Vec<str> needs { std.sys.Env } {
+    axi_toolkit.envconfig.missing_vars(credential_spec())
+}
+
+pub fn describe_environment() -> axi_toolkit.envconfig.EnvironmentReport needs { std.sys.Env } {
+    axi_toolkit.envconfig.describe_environment(credential_spec())
+}
+
+pub fn setup_help(include_doctor: bool) -> Vec<str> {
+    let recs = axi_toolkit.envconfig.setup_recovery(credential_spec(), include_doctor)
+    axi_toolkit.render.cli.lines(recs, plex_axi.errors.TOOL)
+}
+
+pub fn config_state(missing: Vec<str>) -> str needs { std.sys.Env } {
+    if !missing.is_empty() {
+        let joined = std.text.join(missing, " and ")
+        return "$joined not set, so no command here can reach a server yet"
+    }
+    let d = describe_environment()
+    "${d.url_var} and ${d.token_var} are set"
+}

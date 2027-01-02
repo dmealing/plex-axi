@@ -1,0 +1,151 @@
+/// `plex-axi genres|moods|styles` matching `src/plex_axi/commands/genres.py`.
+namespace plex_axi.commands.genres
+
+pub const DEFAULT_LIMIT: u64 = 300
+
+priv fn field_and_fixed(name: str) -> (str, Option<str>) {
+    match name {
+        "styles" => ("style", .Some("artist")),
+        "moods" => ("mood", .None),
+        _ => ("genre", .Some("artist")),
+    }
+}
+
+pub fn command_for(name: str) -> plex_axi.argspec.Command {
+    let ff = field_and_fixed(name)
+    let field = ff.0
+    let fixed = ff.1
+    let flags: Vec<plex_axi.argspec.Flag> = []
+    let notes: Vec<str> = [
+        "the values this library will accept for `search --$field`, read from the server",
+    ]
+    match fixed {
+        .Some(fix) => {
+            notes.push("$name are carried on the $fix in a Plex music library, not on the track")
+        },
+        .None => {
+            flags.push(plex_axi.argspec.Flag {
+                name: "--type",
+                metavar: "<track|album|artist>",
+                default_val: .Some("track"),
+            })
+            notes.push("moods are written at every level; --type chooses which set to list")
+        },
+    }
+    flags.push(plex_axi.argspec.Flag {
+        name: "--limit",
+        metavar: "<n>",
+        default_val: .Some("300"),
+    })
+    plex_axi.argspec.Command {
+        name: name.clone(),
+        summary: "List the $name this library uses",
+        usage: "usage: plex-axi $name [flags]",
+        default_sub: .Some(name.clone()),
+        subs: [
+            plex_axi.argspec.Sub {
+                name: name.clone(),
+                flags: move flags,
+                summary: "List every $field",
+            },
+        ],
+        notes: move notes,
+        examples: ["plex-axi $name", "plex-axi search --$field '<value>'"],
+    }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+pub fn run(
+    mut ctx: plex_axi.cli.Context,
+    name: str,
+    parsed: plex_axi.argspec.Parsed,
+) -> plex_axi.output.Document needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let ff = field_and_fixed(name)
+    let field = ff.0
+    let libtype = match ff.1 {
+        .Some(f) => move f,
+        .None => plex_axi.commands.common.parse_libtype(parsed.get_str("type"), "track")?,
+    }
+    let limit = plex_axi.commands.common.parse_limit(parsed.get_str("limit"), DEFAULT_LIMIT, 2000u64)?
+    let server = ctx.get_server()?
+    let section = ctx.get_section()?
+
+    let choices = try {
+        plex_axi.music.list_filter_choices(server, mut section, field, libtype)?
+    } catch {
+        err => {
+            if err is .ApiStatus { reason, .. } {
+                if reason.contains("Unknown filter field") {
+                    let art = plex_axi.commands.common.article(field)
+                    let lines: Vec<str> = []
+                    if libtype != "artist" {
+                        lines.push("Run `plex-axi $name --type artist` if this library tags artists instead")
+                    }
+                    lines.push("available types: track, album, artist")
+                    fail plex_axi.errors.usage(
+                        "this library does not tag ${libtype}s with $art $field",
+                        "NO_SUCH_FILTER_FIELD",
+                        lines,
+                    )
+                }
+            }
+            fail plex_axi.plex.translate(err, "the $name list", [])
+        },
+    }
+
+    let titles: Vec<str> = []
+    for c in choices {
+        let t = axi_toolkit.pystr.strip(c.title)
+        if !t.is_empty() && !titles.contains(t) {
+            titles.push(move t)
+        }
+    }
+    titles.sort_by { a, b => cmp_str(a, b) }
+
+    let shown: Vec<str> = []
+    for i in 0..titles.len() {
+        if i >= limit {
+            break
+        }
+        shown.push(titles[i].clone())
+    }
+
+    let doc = plex_axi.output.Document.new()
+    doc.push_str("count", "${shown.len()} of ${titles.len()} total")
+    doc.push_str("field", "$libtype.$field")
+
+    if titles.is_empty() {
+        doc.push_str(name, "0 $name on this library")
+        doc.push_help([
+            "This library has no $field tags; Plex writes them when it matches an item",
+            "Run `plex-axi doctor` to confirm the library is scanned and analysed",
+        ])
+        return doc
+    }
+
+    doc.push_val(name, axi_toolkit.toon.Value.str_array(shown))
+    let q = plex_axi.commands.common.quoted(shown[0])
+    let hlines: Vec<str> = ["Run `plex-axi search --$field $q` to search on one of these"]
+    if titles.len() > shown.len() {
+        hlines.push("Run `plex-axi $name --limit ${titles.len()}` for all ${titles.len()}")
+    }
+    hlines.push("Values are exact: pass one of these strings, not a synonym for it")
+    doc.push_help(hlines)
+    doc
+}

@@ -1,0 +1,188 @@
+/// Response shape classification, credential attribute names, and GET-action path checks.
+namespace plex_axi.toolkit.shapes
+
+pub const EMPTY: str = "empty"
+pub const UNPARSEABLE: str = "unparseable"
+pub const FOREIGN: str = "foreign"
+
+/// Classify a non-XML / empty response body.
+pub fn answer_kind(body: str) -> str {
+    let trimmed = axi_toolkit.pystr.strip(body)
+    if trimmed.is_empty() {
+        return EMPTY
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.starts_with("<!doctype") {
+        let rest = axi_toolkit.pystr.strip(lower[9..lower.len()])
+        if rest.starts_with("html") {
+            return FOREIGN
+        }
+    }
+    if lower.starts_with("<html") {
+        if lower.len() == 5u64 {
+            return FOREIGN
+        }
+        let next = lower.byte(5u64)
+        if next == '>' || next == ' ' || next == '\t' || next == '\n' || next == '\r' {
+            return FOREIGN
+        }
+    }
+    UNPARSEABLE
+}
+
+pub fn is_foreign_root(tag: str) -> bool {
+    std.text.ascii_lower_str(tag) == "html"
+}
+
+pub fn parsed_fault(root_tag: Option<str>) -> Option<str> {
+    match root_tag {
+        .None => .Some(EMPTY),
+        .Some(t) => if is_foreign_root(t) { .Some(FOREIGN) } else { .None },
+    }
+}
+
+pub fn is_server_fault(status: u16) -> bool {
+    status >= 500u16
+}
+
+/// Whether an attribute name indicates a credential value.
+pub fn is_credential_name(name: str) -> bool {
+    let lo = std.text.ascii_lower_str(name)
+    lo.contains("token")
+        || lo.contains("secret")
+        || lo.contains("password")
+        || lo.contains("passwd")
+        || lo.contains("authkey")
+        || lo.contains("apikey")
+        || lo.contains("credential")
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10u8)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10u8)
+    }
+    .None
+}
+
+/// Percent-decode `%XX` sequences (matching Python's `urllib.parse.unquote`).
+pub fn percent_unquote(s: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2u64 < s.len() {
+            if hex_val(s.byte(i + 1u64)) is .Some(hi) {
+                if hex_val(s.byte(i + 2u64)) is .Some(lo) {
+                    bytes.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        bytes.push_byte(s.byte(i))
+        i += 1u64
+    }
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// Percent-decode up to 3 rounds, collapse repeated slashes, and ASCII-lowercase.
+pub fn normalise_path(path: str) -> str {
+    let decoded = path.clone()
+    for _ in 0..3 {
+        let again = percent_unquote(decoded)
+        if again == decoded {
+            break
+        }
+        decoded = move again
+    }
+    let collapsed = std.bytes.Bytes.new()
+    let prev_slash = false
+    for i in 0..decoded.len() {
+        let b = decoded.byte(i)
+        if b == '/' {
+            if !prev_slash {
+                collapsed.push_byte('/')
+                prev_slash = true
+            }
+        } else {
+            prev_slash = false
+            collapsed.push_byte(b)
+        }
+    }
+    let text = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move collapsed))
+    // Lowercase ASCII (preserves UTF-8 non-ASCII intact).
+    std.text.ascii_lower_str(text)
+}
+
+pub fn has_dot_segments(path: str) -> bool {
+    let norm = normalise_path(path)
+    for seg in norm.split("/") {
+        if seg == "." || seg == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+pub fn acts_on_get(path: str) -> bool {
+    let plain = trim_trailing_slashes(normalise_path(path))
+    let probe = "$plain/"
+    let prefixes: Vec<str> = [
+        "/:/",
+        "/player/",
+        "/playqueues/",
+        "/butler/",
+        "/updater/",
+        "/actions/",
+    ]
+    for p in prefixes {
+        if probe.starts_with(p) {
+            return true
+        }
+    }
+    let endings: Vec<str> = [
+        "/refresh",
+        "/analyze",
+        "/emptytrash",
+        "/optimize",
+        "/unmatch",
+        "/match",
+        "/scrobble",
+        "/unscrobble",
+        "/clean/bundles",
+    ]
+    for e in endings {
+        if plain.ends_with(e) {
+            return true
+        }
+    }
+    false
+}
+
+test "shapes acts_on_get dot segments credentials and answer_kind" {
+    assert acts_on_get("/:/rate")
+    assert acts_on_get("/%3A/rate")
+    assert acts_on_get("//:/rate")
+    assert acts_on_get("/library/sections/3/refresh")
+    assert !acts_on_get("/library/sections")
+    assert has_dot_segments("/library/../identity")
+    assert !has_dot_segments("/library/sections")
+    assert is_credential_name("authToken")
+    assert !is_credential_name("title")
+    assert answer_kind("   ") == EMPTY
+    assert answer_kind("<!DOCTYPE html><html></html>") == FOREIGN
+    assert answer_kind("{}") == UNPARSEABLE
+}

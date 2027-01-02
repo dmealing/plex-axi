@@ -1,0 +1,256 @@
+/// The no-argument home view matching `src/plex_axi/commands/home.py`.
+namespace plex_axi.commands.home
+
+pub const DESCRIPTION: str = "Structured, per-field music search and diagnosis against a Plex Media Server. Prefer this over raw curl or a free-text search for anything about a music library."
+pub const RECENT_SHOWN: u64 = 3
+
+pub fn command_spec() -> plex_axi.argspec.Command {
+    plex_axi.argspec.Command {
+        name: "home",
+        summary: "Show this music library at a glance",
+        usage: "usage: plex-axi",
+        default_sub: .Some("home"),
+        subs: [
+            plex_axi.argspec.Sub {
+                name: "home",
+                summary: "Show the server, the library and what is happening",
+            },
+        ],
+        examples: ["plex-axi"],
+    }
+}
+
+pub fn executable_path() -> str needs { std.sys.Env, std.sys.Process } {
+    let resolved = (try std.sys.Process.self_path()).ok() ?? "plex-axi"
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() && resolved.starts_with(home) {
+            let tail = resolved[home.len()..resolved.len()]
+            return "~$tail"
+        }
+    }
+    resolved
+}
+
+priv fn dedupe_lines(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for ln in lines {
+        if !ln.is_empty() && !out.contains(ln) {
+            out.push(ln.clone())
+        }
+    }
+    out
+}
+
+priv fn counts_line(server: plex_axi.plex.Server, section: plex_axi.music.Section) -> str needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} {
+    let items: Vec<(str, str)> = [("artist", "artists"), ("album", "albums"), ("track", "tracks")]
+    let parts: Vec<str> = []
+    let path = "/library/sections/${section.key}/all"
+    for item in items {
+        let code = plex_axi.music.libtype_code(item.0)
+        let res = try server.query(
+            path,
+            [
+                ("includeCollections", "0"),
+                ("type", code),
+                ("X-Plex-Container-Size", "0"),
+                ("X-Plex-Container-Start", "0"),
+            ],
+            [],
+        )
+        let part = match res {
+            .Ok(el) => {
+                match el.total_or_size() {
+                    .Some(n) => "$n ${item.1}",
+                    .None => "? ${item.1}",
+                }
+            },
+            .Err(_) => "? ${item.1}",
+        }
+        parts.push(move part)
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn analysis_line(
+    server: plex_axi.plex.Server,
+    mut section: plex_axi.music.Section,
+) -> str needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} {
+    let sw = plex_axi.music.sonic_analysis(server, section)
+    let state = match sw {
+        .Some(true) => "sonic analysis is on for this library",
+        .Some(false) => "sonic analysis is off for this library, so `similar` has no seeds",
+        .None => "this server did not say whether sonic analysis is on",
+    }
+    let res = try plex_axi.music.list_filter_choices(server, mut section, "mood", "track")
+    match res {
+        .Ok(moods) => {
+            let p = plex_axi.commands.common.plural(moods.len(), "track mood")
+            "$state; $p in use"
+        },
+        .Err(_) => state,
+    }
+}
+
+priv fn recent_rows(
+    server: plex_axi.plex.Server,
+    section: plex_axi.music.Section,
+) -> Vec<axi_toolkit.toon.Value> needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+    std.sys.Clock,
+} {
+    let path = "/library/sections/${section.key}/all"
+    let res = try server.query_container(
+        path,
+        [("includeGuids", "1"), ("sort", "album.addedAt:desc"), ("type", "9")],
+        0u64,
+        RECENT_SHOWN,
+    )
+    let el = match res {
+        .Ok(e) => move e,
+        .Err(_) => return [],
+    }
+    let out: Vec<axi_toolkit.toon.Value> = []
+    for child in el.children {
+        if child.tag != "Directory" {
+            continue
+        }
+        let rk = child.attr_i64("ratingKey") ?? 0i64
+        out.push(.Object {
+            entries: [
+                axi_toolkit.toon.Entry { key: "key", value: .Int { value: rk } },
+                axi_toolkit.toon.Entry { key: "album", value: .Str { value: child.attr_or("title", "") } },
+                axi_toolkit.toon.Entry { key: "artist", value: .Str { value: child.attr_or("parentTitle", "") } },
+                axi_toolkit.toon.Entry { key: "added", value: .Str { value: plex_axi.music.date_only(child.attr("addedAt")) } },
+            ],
+        })
+    }
+    out
+}
+
+priv fn playing_line(server: plex_axi.plex.Server) -> str needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} {
+    let res = try server.query_all("/status/sessions", [])
+    let el = match res {
+        .Ok(e) => move e,
+        .Err(_) => return "not reported by this server",
+    }
+    let total: u64 = 0
+    let music: u64 = 0
+    for child in el.children {
+        total += 1u64
+        if child.attr_or("type", "") == "track" {
+            music += 1u64
+        }
+    }
+    if total == 0u64 {
+        return "nothing"
+    }
+    let mp = plex_axi.commands.common.plural(music, "music stream")
+    let tp = plex_axi.commands.common.plural(total, "stream")
+    "$mp of $tp (run `plex-axi sessions`)"
+}
+
+pub fn run(
+    mut ctx: plex_axi.cli.Context,
+) -> plex_axi.output.Document needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} {
+    let doc = plex_axi.output.Document.new()
+    doc.push_str("bin", executable_path())
+    doc.push_str("description", DESCRIPTION)
+    doc.push_str("writes", plex_axi.writes.state())
+
+    let missing = plex_axi.config.missing_env_vars()
+    if !missing.is_empty() {
+        doc.push_str("config", plex_axi.config.config_state(missing))
+        doc.push_val("commands", axi_toolkit.toon.Value.str_array(plex_axi.cli.command_order()))
+        let hlines = plex_axi.config.setup_help(true)
+        hlines.push("Run `plex-axi --help` for the whole command reference")
+        doc.push_help(hlines)
+        return doc
+    }
+
+    let cfg_res = try ctx.get_config()
+    let cfg = match cfg_res {
+        .Ok(c) => move c,
+        .Err(exc) => {
+            doc.push_str("server", "not reached: ${exc.message}")
+            let hlines = plex_axi.errors.help_lines_for(exc)
+            hlines.push("Run `plex-axi doctor` to see which check fails")
+            doc.push_help(dedupe_lines(hlines))
+            return doc
+        },
+    }
+    doc.push_str("url", cfg.base_url)
+
+    let srv_res = try ctx.get_server()
+    let server = match srv_res {
+        .Ok(s) => move s,
+        .Err(exc) => {
+            doc.push_str("server", "not reached: ${exc.message}")
+            let hlines = plex_axi.errors.help_lines_for(exc)
+            hlines.push("Run `plex-axi doctor` to see which check fails")
+            doc.push_help(dedupe_lines(hlines))
+            return doc
+        },
+    }
+
+    let sec_res = try ctx.get_section()
+    let section = match sec_res {
+        .Ok(s) => move s,
+        .Err(exc) => {
+            doc.push_str("server", "not reached: ${exc.message}")
+            let hlines = plex_axi.errors.help_lines_for(exc)
+            hlines.push("Run `plex-axi doctor` to see which check fails")
+            doc.push_help(dedupe_lines(hlines))
+            return doc
+        },
+    }
+
+    doc.push_str("server", "${server.friendly_name} (Plex Media Server ${server.version})")
+    doc.push_str("library", "${section.title} (key ${section.key})")
+    doc.push_str("holds", counts_line(server, section))
+    doc.push_str("analysis", analysis_line(server, mut section))
+
+    let rec = recent_rows(server, section)
+    if !rec.is_empty() {
+        doc.push_val("recent", .Array { items: move rec })
+    }
+    doc.push_str("playing", playing_line(server))
+
+    doc.push_help([
+        "Run `plex-axi search --artist '<name>' --track '<title>'` to search field by field",
+        "Run `plex-axi genres` (or `moods`, `styles`) for the values this library will accept",
+        "Run `plex-axi track <key>` for one item's tags, analysis version and file details",
+        "Run `plex-axi pick --rated-min 4` for something to play right now",
+        "Run `plex-axi doctor` when something looks wrong",
+    ])
+    doc
+}

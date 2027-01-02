@@ -1,0 +1,99 @@
+/// Error types and helpers wrapping `axi_toolkit.errors` with `plex-axi` defaults.
+namespace plex_axi.errors
+
+pub const TOOL: str = "plex-axi"
+pub const VERSION: str = "0.9.1" // x-release-please-version
+
+pub const EXIT_OK: i32 = axi_toolkit.errors.EXIT_OK
+pub const EXIT_ERROR: i32 = axi_toolkit.errors.EXIT_ERROR
+pub const EXIT_USAGE: i32 = axi_toolkit.errors.EXIT_USAGE
+
+/// Construct an `AxiError` with pre-rendered help lines (matching Python `plex_axi.errors`).
+pub fn make_error(
+    kind: axi_toolkit.errors.ErrorKind,
+    message: str,
+    code: str,
+    help_lines: Vec<str>,
+) -> axi_toolkit.errors.AxiError {
+    let err = axi_toolkit.errors.AxiError.new(kind, message)
+    if !code.is_empty() {
+        err = err.with_code(code)
+    }
+    let recs: Vec<axi_toolkit.errors.Recovery> = []
+    for line in help_lines {
+        if !line.is_empty() {
+            recs.push(axi_toolkit.errors.Recovery.raw_note(line))
+        }
+    }
+    err.with_recovery(move recs)
+}
+
+pub fn usage(message: str, code: str, help_lines: Vec<str>) -> axi_toolkit.errors.AxiError {
+    make_error(.Usage, message, code, help_lines)
+}
+
+pub fn general(message: str, code: str, help_lines: Vec<str>) -> axi_toolkit.errors.AxiError {
+    make_error(.Axi, message, code, help_lines)
+}
+
+pub fn config(message: str, code: str, help_lines: Vec<str>) -> axi_toolkit.errors.AxiError {
+    make_error(.Config, message, code, help_lines)
+}
+
+pub fn connection_failed(message: str, code: str, help_lines: Vec<str>) -> axi_toolkit.errors.AxiError {
+    make_error(.ConnectionFailed, message, code, help_lines)
+}
+
+pub fn auth_failed(message: str, code: str, help_lines: Vec<str>) -> axi_toolkit.errors.AxiError {
+    make_error(.AuthFailed, message, code, help_lines)
+}
+
+pub fn not_found(message: str, code: str, help_lines: Vec<str>) -> axi_toolkit.errors.AxiError {
+    make_error(.NotFound, message, code, help_lines)
+}
+
+pub fn api_error(message: str, code: str, help_lines: Vec<str>) -> axi_toolkit.errors.AxiError {
+    make_error(.Api, message, code, help_lines)
+}
+
+pub fn unsupported(message: str, help_lines: Vec<str>) -> axi_toolkit.errors.AxiError {
+    make_error(.Axi, message, axi_toolkit.errors.CODE_UNSUPPORTED, help_lines)
+}
+
+/// Render all non-empty recovery lines for `TOOL`.
+pub fn help_lines_for(err: axi_toolkit.errors.AxiError) -> Vec<str> {
+    let raw = axi_toolkit.render.cli.lines(err.recovery, TOOL)
+    let out: Vec<str> = []
+    for line in raw {
+        if !line.is_empty() {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// Format a float the way Python's `{value:g}` formats ordinary numbers (timeout, stars, distance).
+pub fn fmt_g(value: f64) -> str {
+    if value == 0.0 {
+        return "0"
+    }
+    let rounded = std.f64.round(value)
+    if std.f64.abs(value - rounded) < 1e-9 && std.f64.abs(value) < 1e15 {
+        let n = rounded.to_i64()
+        let out = ""
+        std.text.push_i64(mut out, n)
+        return out
+    }
+    let s = std.text.show(value)
+    if s.contains(".") && !s.contains("e") && !s.contains("E") {
+        let end = s.len()
+        while end > 0u64 && s.byte(end - 1u64) == '0' {
+            end -= 1u64
+        }
+        if end > 0u64 && s.byte(end - 1u64) == '.' {
+            end -= 1u64
+        }
+        return s[0..end].clone()
+    }
+    s
+}

@@ -5,7 +5,7 @@
 # check rather than a list that changes with the matrix.
 #
 # Every check is a section of `scripts/ci-local.sh`, which the local no-mistakes
-# gate also runs; each job here only schedules one section.
+# gate also runs; each job here only schedules its sections on a runner.
 name: ci
 
 on:
@@ -165,12 +165,32 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: scripts/ci-local.sh --only model
 
+  # The read-only Blood implementation in blood/. Uses the runner's Clang >= 18
+  # when present, fetches the pinned Blood compiler archive (verified by SHA-256)
+  # into blood/.toolchain/, builds the binary into a temp dir, and compares all
+  # reading commands byte-for-byte against the Python tool in `.venv`.
+  blood:
+    name: blood
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m venv --clear .venv
+      - run: .venv/bin/python -m pip install --upgrade pip
+      - run: .venv/bin/pip install -e ".[dev]"
+      - run: scripts/ci-local.sh --only bloodlint --only bloodtest
+
   # The one check to require on `main`. `always()` so that a failed or cancelled
   # job fails this one instead of leaving it skipped, which would count as a
   # pass. `skipped` is accepted: `commits` does not run on a pull request.
   ci:
     name: ci
-    needs: [leakcheck, commits, lint, test, skill, model]
+    needs: [leakcheck, commits, lint, test, skill, model, blood]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

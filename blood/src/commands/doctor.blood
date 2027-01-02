@@ -1,0 +1,159 @@
+/// `plex-axi doctor` matching `src/plex_axi/commands/doctor.py`.
+namespace plex_axi.commands.doctor
+
+pub fn command_spec() -> plex_axi.argspec.Command {
+    plex_axi.argspec.Command {
+        name: "doctor",
+        summary: "Check the environment, the server, the music library and its filters",
+        usage: "usage: plex-axi doctor",
+        default_sub: .Some("doctor"),
+        subs: [
+            plex_axi.argspec.Sub {
+                name: "doctor",
+                summary: "Run every connection check",
+            },
+        ],
+        notes: [
+            "exits non-zero when any check fails, so it works as a CI or hook gate",
+            "`sonic analysis` is reported and never fails the run: a library with it off is healthy, and `similar` simply has nothing to return",
+            "a rejected token is reported as invalid or expired separately, because Plex answers 401 to both and only the response text tells them apart",
+        ],
+        examples: [
+            "plex-axi doctor",
+            "plex-axi --section 'Example Music' doctor",
+        ],
+    }
+}
+
+priv fn make_check(name: str, status: str, detail: str) -> axi_toolkit.toon.Value {
+    .Object {
+        entries: [
+            axi_toolkit.toon.Entry { key: "check", value: .Str { value: name.clone() } },
+            axi_toolkit.toon.Entry { key: "status", value: .Str { value: status.clone() } },
+            axi_toolkit.toon.Entry { key: "detail", value: .Str { value: detail.clone() } },
+        ],
+    }
+}
+
+priv fn finish_doc(
+    move checks: Vec<axi_toolkit.toon.Value>,
+    healthy: bool,
+    version: str,
+    extra_help: Vec<str>,
+) -> plex_axi.output.Document {
+    let doc = plex_axi.output.Document.new()
+    doc.push_bool("healthy", healthy)
+    doc.push_val("checks", .Array { items: move checks })
+    if !version.is_empty() {
+        doc.push_str("version", version)
+    }
+    if !healthy {
+        let deduped: Vec<str> = []
+        for ln in extra_help {
+            if !ln.is_empty() && !deduped.contains(ln) {
+                deduped.push(ln.clone())
+            }
+        }
+        for ln in plex_axi.config.setup_help(false) {
+            if !ln.is_empty() && !deduped.contains(ln) {
+                deduped.push(ln.clone())
+            }
+        }
+        doc.push_help(deduped)
+        doc.exit_code = .Some(1)
+    }
+    doc
+}
+
+pub fn run(
+    mut ctx: plex_axi.cli.Context,
+) -> plex_axi.output.Document needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} {
+    let env = plex_axi.config.describe_environment()
+    let checks: Vec<axi_toolkit.toon.Value> = []
+
+    let missing = plex_axi.config.missing_env_vars()
+    if !missing.is_empty() {
+        let joined = std.text.join(missing, " and ")
+        checks.push(make_check("environment", "fail", "$joined not set"))
+        return finish_doc(move checks, false, "", [])
+    }
+    checks.push(make_check("environment", "ok", "${env.url_var} and ${env.token_var} are set"))
+
+    let srv_res = try ctx.get_server()
+    let server = match srv_res {
+        .Ok(s) => move s,
+        .Err(exc) => {
+            checks.push(make_check("server", "fail", exc.message))
+            return finish_doc(move checks, false, "", plex_axi.errors.help_lines_for(exc))
+        },
+    }
+    checks.push(make_check(
+        "server",
+        "ok",
+        "${server.friendly_name} (Plex Media Server ${server.version})",
+    ))
+
+    let sec_res = try ctx.get_section()
+    let section = match sec_res {
+        .Ok(s) => move s,
+        .Err(exc) => {
+            checks.push(make_check("music library", "fail", exc.message))
+            return finish_doc(move checks, false, "", plex_axi.errors.help_lines_for(exc))
+        },
+    }
+    checks.push(make_check(
+        "music library",
+        "ok",
+        "${section.title} (key ${section.key}, type ${plex_axi.plex.MUSIC_SECTION_TYPE})",
+    ))
+
+    let healthy = true
+    let meta_res = try plex_axi.music.ensure_meta(server, mut section)
+    match meta_res {
+        .Ok(_) => {
+            let fields = plex_axi.music.advertised_fields(section, "track")
+            let required: Vec<str> = ["title", "userRating"]
+            let absent: Vec<str> = []
+            for req in required {
+                if !fields.contains(req) {
+                    absent.push(req.clone())
+                }
+            }
+            if !absent.is_empty() {
+                healthy = false
+                let joined = std.text.join(absent, ", ")
+                checks.push(make_check(
+                    "filter fields",
+                    "fail",
+                    "this library does not advertise $joined for a track; a structured search cannot be built on it yet",
+                ))
+            } else {
+                let p = plex_axi.commands.common.plural(fields.len(), "queryable field")
+                checks.push(make_check("filter fields", "ok", "$p on a track"))
+            }
+        },
+        .Err(_) => {
+            healthy = false
+            checks.push(make_check(
+                "filter fields",
+                "fail",
+                "the library did not answer with its filter metadata",
+            ))
+        },
+    }
+
+    let sw = plex_axi.music.sonic_analysis(server, section)
+    match sw {
+        .Some(true) => checks.push(make_check("sonic analysis", "ok", "on for this library; `similar` has seeds to use")),
+        .Some(false) => checks.push(make_check("sonic analysis", "off", "off for this library, so `similar` returns nothing for every seed")),
+        .None => checks.push(make_check("sonic analysis", "unknown", "this server did not report the preference")),
+    }
+
+    finish_doc(move checks, healthy, server.version, [])
+}

@@ -1,0 +1,22 @@
+/// Main binary entry point for the Blood `plex-axi` port.
+///
+/// Wires `std.sys.Host`, `tls.Disabled` (no unaudited TLS), `http.ClientFetch`
+/// allowing local HTTP + private IPs (for LAN Plex servers and 127.0.0.1 tests),
+/// `axi_toolkit.redact.Boundary.Live`, and `plex_axi.output.DebugLog.Live`.
+namespace plex_axi
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }),
+        axi_toolkit.redact.Boundary.Live,
+        plex_axi.output.DebugLog.Live,
+    } {
+        plex_axi.cli.run_cli(std.os.args())
+    }
+}

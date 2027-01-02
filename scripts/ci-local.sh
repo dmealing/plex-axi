@@ -14,6 +14,8 @@
 #   test       pytest, once, on the interpreter that built .venv
 #   skill      plex-axi skill --check
 #   model      metaobjects verify --codegen and --templates, then the capture report
+#   bloodlint  blood/: blood check plex_axi and blood lint plex_axi (pinned v0.0.30)
+#   bloodtest  blood/: blood test plex_axi, build plex-axi, and byte-for-byte Python parity
 #
 # Usage:
 #   scripts/ci-local.sh                        # every section
@@ -64,7 +66,7 @@ self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}
 root=$(dirname "$self")/..
 cd "$root" || exit 1
 
-SECTIONS=(leakcheck commits lint test skill model)
+SECTIONS=(leakcheck commits lint test skill model bloodlint bloodtest)
 METAOBJECTS=${METAOBJECTS:-"metaobjects==1.3.0"}
 AXI_TOOLKIT=${AXI_TOOLKIT:-"axi-toolkit[metagen]==1.0.1"}
 MATRIX_PYTHONS=${MATRIX_PYTHONS:-"3.10 3.11 3.12 3.13 3.14"}
@@ -155,6 +157,32 @@ sec_model() {
   echo "model: --db skipped (unsupported in the Python port; no database); no requirements ledger"
   # Both directions of the capture check, in words; pytest runs the failing one.
   python3 tests/plexmodel/capture_contract.py
+}
+
+# THE BLOOD IMPLEMENTATION. blood/ holds the read-only Blood port beside the
+# Python package, pinned to Blood v0.0.30 in blood/TOOLCHAIN and to a commit of
+# dmealing/axi-toolkit in blood/package.blood. Nothing is installed system-wide
+# or in $HOME: blood/scripts/fetch-toolchain.sh verifies SHA-256 and unpacks
+# into git-ignored blood/.toolchain/, and throwaway binaries go under
+# $DEV_SCRATCH (or $TMPDIR) and are removed when the section ends.
+sec_bloodlint() {
+  cd "$root/blood" || return 1
+  ./scripts/fetch-toolchain.sh
+  ./scripts/blood.sh check plex_axi
+  ./scripts/blood.sh lint plex_axi
+}
+
+sec_bloodtest() {
+  ensure_venv
+  cd "$root/blood" || return 1
+  ./scripts/fetch-toolchain.sh
+  ./scripts/blood.sh test plex_axi
+  # Not local, for the reason the comment under sec_test gives.
+  blood_tmp=$(mktemp -d "${DEV_SCRATCH:-${TMPDIR:-/tmp}}/plex-blood.XXXXXX")
+  trap 'rm -rf "$blood_tmp"' EXIT
+  ./scripts/blood.sh build plex_axi.main -o "$blood_tmp/plex-axi"
+  "$root/.venv/bin/python" ./scripts/test-parity.py --self-test "$blood_tmp/plex-axi"
+  "$root/.venv/bin/python" ./scripts/test-parity.py "$blood_tmp/plex-axi"
 }
 
 # Each section runs in its own subshell under `set -e`, so its first failing

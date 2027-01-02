@@ -1,0 +1,669 @@
+/// Plex Media Server HTTP transport, XML DOM parser, hardening, and error translation.
+/// Matches `src/plex_axi/plex.py` using Blood's first-party `http` and `xml` packages.
+namespace plex_axi.plex
+
+pub const SECTION_VAR: str = "PLEX_SECTION"
+pub const MUSIC_SECTION_TYPE: str = "artist"
+
+// ------------------------------------------------------------------ XML DOM
+
+pub struct Attr {
+    pub name: str
+    pub value: str
+}
+
+pub struct Element {
+    pub tag: str
+    pub attrs: Vec<Attr> = []
+    pub children: Vec<Element> = []
+}
+
+pub fn Element.attr(e: Element, name: str) -> Option<str> {
+    for a in e.attrs {
+        if a.name == name {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Element.attr_or(e: Element, name: str, fallback: str) -> str {
+    e.attr(name) ?? fallback.clone()
+}
+
+pub fn Element.attr_i64(e: Element, name: str) -> Option<i64> {
+    match e.attr(name) {
+        .Some(s) => {
+            if s.is_empty() {
+                .None
+            } else {
+                let p: Option<i64> = try std.num.parse_i64(axi_toolkit.pystr.strip(s))
+                p
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn Element.attr_f64(e: Element, name: str) -> Option<f64> {
+    match e.attr(name) {
+        .Some(s) => {
+            if s.is_empty() {
+                .None
+            } else {
+                (try std.num.parse_f64(axi_toolkit.pystr.strip(s))).ok()
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn Element.attr_bool(e: Element, name: str) -> Option<bool> {
+    match e.attr(name) {
+        .Some(s) => {
+            let lo = std.text.ascii_lower_str(axi_toolkit.pystr.strip(s))
+            if lo == "1" || lo == "true" {
+                .Some(true)
+            } else if lo == "0" || lo == "false" {
+                .Some(false)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn Element.copy_el(e: Element) -> Element {
+    let attrs: Vec<Attr> = []
+    for a in e.attrs {
+        attrs.push(Attr { name: a.name.clone(), value: a.value.clone() })
+    }
+    let children: Vec<Element> = []
+    for c in e.children {
+        children.push(c.copy_el())
+    }
+    Element { tag: e.tag.clone(), attrs: move attrs, children: move children }
+}
+
+pub fn Element.total_or_size(e: Element) -> Option<i64> {
+    if e.attr_i64("totalSize") is .Some(n) {
+        return .Some(n)
+    }
+    e.attr_i64("size")
+}
+
+/// Internal transport / protocol error translated at the boundary by `connect` or `translate`.
+pub enum PlexError {
+    Unauthorized { body: str }
+    NotFound { status: u16, reason: str, body: str }
+    ApiStatus { status: u16, reason: str, body: str }
+    Malformed { kind: str }
+    Timeout { detail: str }
+    Connection { detail: str }
+}
+
+priv fn bytes_to_str(raw: [u8]) -> str {
+    std.sys.decode_utf8_lossy(raw.to_vec())
+}
+
+priv fn parse_element_from_token(tok: xml.Token, buf: [u8]) -> Element {
+    let tag = bytes_to_str(tok.qualified(buf))
+    let attrs: Vec<Attr> = []
+    let it = tok.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        let name = bytes_to_str(a.qualified(buf))
+        let val = a.value(buf)
+        attrs.push(Attr { name: move name, value: move val })
+    }
+    Element { tag: move tag, attrs: move attrs, children: [] }
+}
+
+/// Parse an XML document into an `Element`, rejecting empty/foreign/malformed answers.
+pub fn parse_xml(body: str) -> Element fails { PlexError } {
+    if axi_toolkit.pystr.is_blank(body) {
+        fail .Malformed { kind: plex_axi.toolkit.shapes.EMPTY }
+    }
+    let sc = xml.Scanner.new()
+    let raw = std.bytes.of_str(body)
+    sc.push(raw.view_of())
+    sc.finish()
+
+    let stack: Vec<Element> = []
+    let root: Option<Element> = .None
+    let done = false
+    while !done {
+        let step = try {
+            sc.next()?
+        } catch {
+            _ => fail .Malformed { kind: plex_axi.toolkit.shapes.answer_kind(body) },
+        }
+        match step {
+            .Eof | .NeedMore => done = true,
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let el = parse_element_from_token(token, buf)
+                        stack.push(move el)
+                    },
+                    .EmptyTag => {
+                        let el = parse_element_from_token(token, buf)
+                        if stack.is_empty() {
+                            if root.is_some() {
+                                fail .Malformed { kind: plex_axi.toolkit.shapes.answer_kind(body) }
+                            }
+                            root = .Some(move el)
+                        } else {
+                            let top = stack.len() - 1u64
+                            stack[top].children.push(move el)
+                        }
+                    },
+                    .EndTag => {
+                        let end_name = bytes_to_str(token.qualified(buf))
+                        let popped = match (try stack.pop()).ok() {
+                            .Some(el) => move el,
+                            .None => fail .Malformed { kind: plex_axi.toolkit.shapes.answer_kind(body) },
+                        }
+                        if popped.tag != end_name {
+                            fail .Malformed { kind: plex_axi.toolkit.shapes.answer_kind(body) }
+                        }
+                        if stack.is_empty() {
+                            if root.is_some() {
+                                fail .Malformed { kind: plex_axi.toolkit.shapes.answer_kind(body) }
+                            }
+                            root = .Some(move popped)
+                        } else {
+                            let top = stack.len() - 1u64
+                            stack[top].children.push(move popped)
+                        }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+    if !stack.is_empty() {
+        fail .Malformed { kind: plex_axi.toolkit.shapes.answer_kind(body) }
+    }
+    let el = match move root {
+        .Some(r) => move r,
+        .None => fail .Malformed { kind: plex_axi.toolkit.shapes.answer_kind(body) },
+    }
+    if plex_axi.toolkit.shapes.parsed_fault(.Some(el.tag.clone())) is .Some(kind) {
+        fail .Malformed { kind }
+    }
+    el
+}
+
+// ------------------------------------------------------------------ Server
+
+pub struct Server {
+    pub base_url: str
+    pub token: str
+    pub timeout: f64
+    pub machine_identifier: str
+    pub friendly_name: str
+    pub version: str
+}
+
+priv fn reason_phrase(status: u16) -> str {
+    match status {
+        400u16 => "bad request",
+        401u16 => "unauthorized",
+        403u16 => "forbidden",
+        404u16 => "not found",
+        405u16 => "method not allowed",
+        408u16 => "request timeout",
+        409u16 => "conflict",
+        422u16 => "unprocessable entity",
+        429u16 => "too many requests",
+        500u16 => "internal server error",
+        502u16 => "bad gateway",
+        503u16 => "service unavailable",
+        504u16 => "gateway timeout",
+        _ => "the server refused the request",
+    }
+}
+
+pub fn build_url(base_url: str, path: str, pairs: Vec<(str, str)>) -> str {
+    let url = if path.starts_with("/") {
+        "$base_url$path"
+    } else {
+        "$base_url/$path"
+    }
+    if pairs.is_empty() {
+        return url
+    }
+    for i in 0..pairs.len() {
+        url.push(if i == 0u64 { "?" } else { "&" })
+        std.url.encode_form(mut url, pairs[i].0)
+        url.push("=")
+        std.url.encode_form(mut url, pairs[i].1)
+    }
+    url
+}
+
+priv fn send_get(
+    base_url: str,
+    token: str,
+    timeout_s: f64,
+    path: str,
+    pairs: Vec<(str, str)>,
+    extra_headers: Vec<(str, str)>,
+) -> str needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { PlexError } {
+    let request = build_url("", path, pairs)
+    plex_axi.output.debug("GET $request")
+    let url = build_url(base_url, path, pairs)
+    let ms_f = (if timeout_s > 0.001 { timeout_s } else { 0.001 }) * 1000.0
+    let ms_raw = std.f64.round(ms_f).to_u64()
+    let ms = if ms_raw > 0u64 { ms_raw } else { 1u64 }
+    let timeout = http.ClientTimeout {
+        connect_ms: ms,
+        headers_ms: ms,
+        total_ms: ms,
+        idle_ms: ms,
+    }
+
+    let attempt: u64 = 0
+    while attempt < 2u64 {
+        let req = http.ClientRequest.new(.Get, url).with_timeout(timeout)
+        req = try {
+            req.with_header("X-Plex-Token", token)?
+        } catch {
+            _ => fail .Connection { detail: "invalid token header" },
+        }
+        req = try { req.with_header("X-Plex-Product", "plex-axi")? } catch { _ => fail .Connection { detail: "header" } }
+        req = try { req.with_header("X-Plex-Version", plex_axi.errors.VERSION)? } catch { _ => fail .Connection { detail: "header" } }
+        req = try { req.with_header("X-Plex-Device", "plex-axi")? } catch { _ => fail .Connection { detail: "header" } }
+        req = try { req.with_header("X-Plex-Device-Name", "plex-axi")? } catch { _ => fail .Connection { detail: "header" } }
+        req = try { req.with_header("X-Plex-Client-Identifier", "plex-axi-blood")? } catch { _ => fail .Connection { detail: "header" } }
+        req = try { req.with_header("Accept", "application/xml")? } catch { _ => fail .Connection { detail: "header" } }
+        for h in extra_headers {
+            req = try {
+                req.with_header(h.0, h.1)?
+            } catch {
+                _ => fail .Connection { detail: "invalid header" },
+            }
+        }
+
+        let res = try http.Client.execute(req)
+        match res {
+            .Ok(resp) => {
+                let body = std.sys.decode_utf8_lossy(resp.body)
+                if resp.status == 401u16 {
+                    fail .Unauthorized { body: move body }
+                }
+                if resp.status == 404u16 {
+                    fail .NotFound { status: 404u16, reason: reason_phrase(404u16), body: move body }
+                }
+                if resp.status >= 400u16 {
+                    fail .ApiStatus { status: resp.status, reason: reason_phrase(resp.status), body: move body }
+                }
+                return body
+            },
+            .Err(err) => {
+                match err {
+                    .Response { status, body: err_body, .. } => {
+                        let body = std.sys.decode_utf8_lossy(err_body)
+                        if status == 401u16 {
+                            fail .Unauthorized { body: move body }
+                        }
+                        if status == 404u16 {
+                            fail .NotFound { status: 404u16, reason: reason_phrase(404u16), body: move body }
+                        }
+                        fail .ApiStatus { status, reason: reason_phrase(status), body: move body }
+                    },
+                    .Request { kind, .. } => {
+                        match kind {
+                            .Connect { detail } => {
+                                if attempt == 0u64 {
+                                    attempt += 1u64
+                                    continue
+                                }
+                                fail .Connection { detail: detail.clone() }
+                            },
+                            .Timeout { .. } => fail .Timeout { detail: "timed out" },
+                            other => fail .Connection { detail: std.text.show(other) },
+                        }
+                    },
+                }
+            },
+        }
+    }
+    fail .Connection { detail: "connection failed" }
+}
+
+pub fn Server.query(
+    s: Server,
+    path: str,
+    pairs: Vec<(str, str)>,
+    extra_headers: Vec<(str, str)>,
+) -> Element needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { PlexError } {
+    let body = send_get(s.base_url, s.token, s.timeout, path, pairs, extra_headers)?
+    parse_xml(body)?
+}
+
+pub fn Server.query_simple(
+    s: Server,
+    path: str,
+) -> Element needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { PlexError } {
+    s.query(path, [], [])?
+}
+
+pub fn Server.query_container(
+    s: Server,
+    path: str,
+    pairs: Vec<(str, str)>,
+    start: u64,
+    size: u64,
+) -> Element needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { PlexError } {
+    let start_s = ""
+    std.text.push_u64(mut start_s, start)
+    let size_s = ""
+    std.text.push_u64(mut size_s, size)
+    s.query(
+        path,
+        pairs,
+        [("X-Plex-Container-Start", move start_s), ("X-Plex-Container-Size", move size_s)],
+    )?
+}
+
+const PAGE_SIZE: u64 = 100
+
+pub fn Server.query_all(
+    s: Server,
+    path: str,
+    pairs: Vec<(str, str)>,
+) -> Element needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { PlexError } {
+    let all = s.query_container(path, pairs, 0u64, PAGE_SIZE)?
+    let total = all.total_or_size() ?? 0i64
+    let start = PAGE_SIZE
+    while start < total.to_u64() {
+        let page = s.query_container(path, pairs, start, PAGE_SIZE)?
+        if page.children.is_empty() {
+            break
+        }
+        for child in move std.mem.take(mut page.children) {
+            all.children.push(move child)
+        }
+        start += PAGE_SIZE
+    }
+    all
+}
+
+// ------------------------------------------------------------------ connect
+
+pub fn connect(
+    cfg: plex_axi.config.Config,
+) -> Server needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let t_str = plex_axi.errors.fmt_g(cfg.timeout)
+    plex_axi.output.debug("connecting to ${cfg.base_url} timeout=${t_str}s")
+
+    let res = try {
+        let body = send_get(cfg.base_url, cfg.token, cfg.timeout, "/", [], [])?
+        parse_xml(body)?
+    }
+    let root = match res {
+        .Ok(el) => move el,
+        .Err(err) => {
+            match err {
+                .Unauthorized { body } => fail auth_error(body),
+                .Malformed { kind } => fail malformed_error(cfg.base_url, kind),
+                .NotFound { status, reason, .. } => fail reachability_error(cfg.base_url, status, reason),
+                .ApiStatus { status, reason, .. } => fail reachability_error(cfg.base_url, status, reason),
+                .Timeout { .. } => fail timeout_connect_error(cfg),
+                .Connection { .. } => fail unreachable_connect_error(cfg),
+            }
+        },
+    }
+
+    let machine_id = root.attr("machineIdentifier") ?? ""
+    if machine_id.is_empty() {
+        fail not_plex(cfg.base_url)
+    }
+    let friendly = root.attr_or("friendlyName", "")
+    let ver = root.attr_or("version", "")
+    plex_axi.output.debug("connected: $friendly version $ver")
+    Server {
+        base_url: cfg.base_url.clone(),
+        token: cfg.token.clone(),
+        timeout: cfg.timeout,
+        machine_identifier: move machine_id,
+        friendly_name: move friendly,
+        version: move ver,
+    }
+}
+
+// ------------------------------------------------------------------ translation
+
+priv fn contains_word_expired(lower: str) -> bool {
+    let words = plex_axi.toolkit.matching.fold(lower)
+    for w in axi_toolkit.pystr.split(words) {
+        if w == "expire" || w == "expires" || w == "expired" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn classify_auth_failure(message: str) -> str {
+    let lo = std.text.ascii_lower_str(message)
+    if contains_word_expired(lo) {
+        return "expired"
+    }
+    let collapsed = std.text.join(axi_toolkit.pystr.split(lo), " ")
+    if collapsed.contains("not authoriz")
+        || collapsed.contains("could not be authenticated")
+        || collapsed.contains("invalid token")
+    {
+        return "invalid"
+    }
+    "rejected"
+}
+
+pub fn auth_error(body: str) -> axi_toolkit.errors.AxiError {
+    let kind = classify_auth_failure(body)
+    let detail = match kind {
+        "expired" => "the token has expired",
+        "invalid" => "the token was not accepted",
+        _ => "the server rejected the token",
+    }
+    let hint = match kind {
+        "expired" => "Plex's newer sign-in issues short-lived tokens; mint a fresh one and re-export PLEX_TOKEN",
+        "invalid" => "Check PLEX_TOKEN against a token for this server; a token is per-account, not per-server",
+        _ => "Re-read the token from the Plex web app and re-export PLEX_TOKEN",
+    }
+    let code = match kind {
+        "expired" => "TOKEN_EXPIRED",
+        "invalid" => "TOKEN_INVALID",
+        _ => "TOKEN_REJECTED",
+    }
+    plex_axi.errors.auth_failed(
+        "Plex refused the request: $detail",
+        code,
+        [hint, "Run `plex-axi doctor` to re-check the environment and the connection"],
+    )
+}
+
+priv fn timeout_connect_error(cfg: plex_axi.config.Config) -> axi_toolkit.errors.AxiError {
+    let t_str = plex_axi.errors.fmt_g(cfg.timeout)
+    plex_axi.errors.connection_failed(
+        "${cfg.base_url} did not answer within ${t_str}s",
+        "TIMEOUT",
+        [
+            "Run the command again with `--timeout 60`; the server is reachable but slow",
+            "Check that PLEX_URL names the server on the local network, not plex.tv",
+        ],
+    )
+}
+
+priv fn unreachable_connect_error(cfg: plex_axi.config.Config) -> axi_toolkit.errors.AxiError {
+    plex_axi.errors.connection_failed(
+        "${cfg.base_url} could not be reached",
+        "UNREACHABLE",
+        [
+            "Check that PLEX_URL is the server's address and port, e.g. http://plex.example.com:32400",
+            "Run `plex-axi doctor` to see which check fails",
+        ],
+    )
+}
+
+priv fn reachability_error(base_url: str, status: u16, reason: str) -> axi_toolkit.errors.AxiError {
+    if plex_axi.toolkit.shapes.is_server_fault(status) {
+        return server_error(status, reason, base_url)
+    }
+    not_plex(base_url)
+}
+
+pub fn not_plex(base_url: str) -> axi_toolkit.errors.AxiError {
+    plex_axi.errors.connection_failed(
+        "$base_url answered, but not as a Plex Media Server",
+        "NOT_PLEX",
+        [
+            "Check the port; a Plex Media Server serves its API on 32400 by default",
+            "Run `plex-axi doctor` to see which check fails",
+        ],
+    )
+}
+
+pub fn server_error(status: u16, reason: str, what: str) -> axi_toolkit.errors.AxiError {
+    plex_axi.errors.connection_failed(
+        "$what answered $status ($reason): the server is starting, busy or failing",
+        "SERVER_ERROR",
+        [
+            "Wait a moment and run the command again; a Plex Media Server answers 503 while it starts and while it runs maintenance",
+            "Run `plex-axi doctor` to see whether it has recovered",
+        ],
+    )
+}
+
+pub fn malformed_error(what: str, kind: str) -> axi_toolkit.errors.AxiError {
+    if kind == plex_axi.toolkit.shapes.FOREIGN {
+        return not_plex(what)
+    }
+    let phrase = if kind == plex_axi.toolkit.shapes.EMPTY {
+        "an empty answer"
+    } else {
+        "an answer that is not XML, or is cut short"
+    }
+    plex_axi.errors.connection_failed(
+        "$what sent $phrase",
+        "BAD_RESPONSE",
+        [
+            "Something between this machine and the server is answering in its place, or cut the answer short; check PLEX_URL names the server itself",
+            "Run `plex-axi doctor` to see which check fails",
+        ],
+    )
+}
+
+pub fn translate(
+    err: PlexError,
+    what: str,
+    help_lines: Vec<str>,
+) -> axi_toolkit.errors.AxiError needs {
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} {
+    match err {
+        .Unauthorized { body } => {
+            plex_axi.output.debug("translating Unauthorized while reading $what")
+            auth_error(body)
+        },
+        .NotFound { .. } => {
+            plex_axi.output.debug("translating NotFound while reading $what")
+            let lines: Vec<str> = if help_lines.is_empty() {
+                ["Run `plex-axi` to see what this server holds"]
+            } else {
+                help_lines.clone()
+            }
+            plex_axi.errors.not_found("$what was not found on this server", "NOT_FOUND", lines)
+        },
+        .Malformed { kind } => {
+            plex_axi.output.debug("translating MalformedAnswer while reading $what: $kind")
+            malformed_error("the server, asked for $what,", kind)
+        },
+        .Timeout { detail } => {
+            plex_axi.output.debug("translating Timeout while reading $what: $detail")
+            plex_axi.errors.connection_failed(
+                "the server did not answer in time while reading $what",
+                "TIMEOUT",
+                [
+                    "Run the command again with `--timeout 60`; the server is reachable but slow",
+                    "Run `plex-axi doctor` to re-check the connection",
+                ],
+            )
+        },
+        .Connection { detail } => {
+            plex_axi.output.debug("translating ConnectionError while reading $what: $detail")
+            let lines: Vec<str> = if help_lines.is_empty() {
+                ["Run `plex-axi doctor` to re-check the connection"]
+            } else {
+                help_lines.clone()
+            }
+            plex_axi.errors.connection_failed(
+                "the server stopped answering while reading $what",
+                "UNREACHABLE",
+                lines,
+            )
+        },
+        .ApiStatus { status, reason, .. } => {
+            plex_axi.output.debug("translating BadRequest ($status) while reading $what: $reason")
+            if plex_axi.toolkit.shapes.is_server_fault(status) {
+                return server_error(status, reason, "the server, asked for $what,")
+            }
+            let prefix = if status > 0u16 { "$status " } else { "" }
+            let lines: Vec<str> = if help_lines.is_empty() {
+                [
+                    "Run the command again with `--debug` for what the server answered",
+                    "Run `plex-axi doctor` to check the server and the library",
+                ]
+            } else {
+                help_lines.clone()
+            }
+            plex_axi.errors.api_error(
+                "the server refused to return $what ($prefix$reason)",
+                "REFUSED",
+                lines,
+            )
+        },
+    }
+}

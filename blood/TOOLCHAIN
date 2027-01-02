@@ -1,0 +1,16 @@
+# Pinned Blood compiler and fallback LLVM/Clang toolchain for plex-axi (Blood).
+# Read by blood/scripts/fetch-toolchain.sh; nothing is installed outside blood/.toolchain/.
+#
+# Blood v0.0.30: https://github.com/anomalyco/blood/releases/tag/v0.0.30
+# LLVM 19.1.7:   https://github.com/llvm/llvm-project/releases/tag/llvmorg-19.1.7
+#                (SHA-256 from official SLSA attestation LLVM-19.1.7-Linux-X64.tar.xz.jsonl)
+
+BLOOD_VERSION=0.0.30
+BLOOD_LINUX_X86_64_SHA256=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+BLOOD_LINUX_ARM64_SHA256=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
+BLOOD_MACOS_ARM64_SHA256=302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
+
+LLVM_VERSION=19.1.7
+LLVM_MIN_MAJOR=18
+LLVM_LINUX_X86_64_ASSET=LLVM-19.1.7-Linux-X64.tar.xz
+LLVM_LINUX_X86_64_SHA256=4a5ec53951a584ed36f80240f6fbf8fdd46b4cf6c7ee87cc2d5018dc37caf679

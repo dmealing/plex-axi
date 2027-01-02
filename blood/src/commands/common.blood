@@ -1,0 +1,321 @@
+/// Helpers shared by the command modules, matching `src/plex_axi/commands/_common.py`.
+namespace plex_axi.commands.common
+
+pub const PREVIEW_CHARS: u64 = 800
+
+/// Python's `shlex.quote` exact algorithm:
+/// safe ASCII chars `[A-Za-z0-9_@%+=:,./-]` stay unquoted; empty -> `''`;
+/// otherwise wrap in `'...'` with `'` escaped as `'"'"'`.
+pub fn shlex_quote(s: str) -> str {
+    if s.is_empty() {
+        return "''"
+    }
+    let safe = for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = std.text.is_ascii_alnum(b)
+            || b == '_'
+            || b == '@'
+            || b == '%'
+            || b == '+'
+            || b == '='
+            || b == ':'
+            || b == ','
+            || b == '.'
+            || b == '/'
+            || b == '-'
+        if !ok {
+            break false
+        }
+    } else {
+        true
+    }
+    if safe {
+        return s.clone()
+    }
+    let escaped = s.replace("'", "'\"'\"'")
+    "'$escaped'"
+}
+
+/// Shell-quote a title for a suggestion line, replacing backticks with a placeholder.
+pub fn quoted(value: str) -> str {
+    if value.contains("`") {
+        return "'<exact title>'"
+    }
+    shlex_quote(value)
+}
+
+pub struct KeyRef {
+    pub key: str
+    pub machine: Option<str>
+    pub raw: str
+}
+
+pub fn KeyRef.confirm(r: KeyRef, server_machine: str) -> str fails { axi_toolkit.errors.AxiError } {
+    if !plex_axi.toolkit.ids.same_server(r.machine, server_machine) {
+        let rep = axi_toolkit.pystr.repr(r.raw)
+        fail plex_axi.errors.general(
+            "$rep is a media id for a different server",
+            "MEDIA_ID_OTHER_SERVER",
+            [
+                "A rating key is a row number on one server, so that number names something else here",
+                "Run `plex-axi search --track '<title>'` to find the item on this server",
+            ],
+        )
+    }
+    r.key.clone()
+}
+
+pub fn parse_key(raw: str, command: Vec<str>) -> KeyRef fails { axi_toolkit.errors.AxiError } {
+    let r = plex_axi.toolkit.ids.parse_reference(raw)
+    if r.kind == plex_axi.toolkit.ids.NON_ASCII_DIGITS {
+        let help_lines: Vec<str> = match r.key {
+            .Some(k) => {
+                let cmd_str = std.text.join(command, " ")
+                ["Run `plex-axi $cmd_str $k`"]
+            },
+            .None => [],
+        }
+        let rep = axi_toolkit.pystr.repr(r.raw)
+        fail plex_axi.errors.usage(
+            "a rating key is written in ASCII digits, got $rep",
+            "BAD_RATING_KEY",
+            help_lines,
+        )
+    }
+    if r.usable() {
+        let k = r.key ?? ""
+        return KeyRef { key: move k, machine: move r.machine, raw: move r.raw }
+    }
+    let validated = plex_axi.toolkit.ids.validate_rating_key(r.raw, command)?
+    KeyRef { key: move validated, machine: .None, raw: move r.raw }
+}
+
+pub fn parse_limit(
+    raw: Option<str>,
+    default_val: u64,
+    maximum: u64,
+) -> u64 fails { axi_toolkit.errors.AxiError } {
+    let s = match raw {
+        .Some(v) => v,
+        .None => return default_val,
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(axi_toolkit.pystr.strip(s))
+    let value = match parsed {
+        .Some(n) => n,
+        .None => {
+            let rep = axi_toolkit.pystr.repr(s)
+            fail plex_axi.errors.usage(
+                "--limit needs a whole number, got $rep",
+                "BAD_LIMIT",
+                ["Run the command again with `--limit $default_val`"],
+            )
+        },
+    }
+    if value < 1i64 {
+        fail plex_axi.errors.usage(
+            "--limit must be at least 1, got $value",
+            "BAD_LIMIT",
+            ["Run the command again with `--limit $default_val`"],
+        )
+    }
+    if value.to_u64() > maximum {
+        fail plex_axi.errors.usage(
+            "--limit is capped at $maximum, got $value",
+            "BAD_LIMIT",
+            [
+                "Run the command again with `--limit $maximum`",
+                "Narrow the search instead; a list an agent cannot read is not a result",
+            ],
+        )
+    }
+    value.to_u64()
+}
+
+pub fn parse_libtype(raw: Option<str>, default_val: str) -> str fails { axi_toolkit.errors.AxiError } {
+    let s = match raw {
+        .Some(v) => v,
+        .None => return default_val.clone(),
+    }
+    if s.is_empty() {
+        return default_val.clone()
+    }
+    let lo = std.text.ascii_lower_str(axi_toolkit.pystr.strip(s))
+    let end = lo.len()
+    while end > 0u64 && lo.byte(end - 1u64) == 's' {
+        end -= 1u64
+    }
+    let value = if end == 0u64 { default_val.clone() } else { lo[0..end].clone() }
+    if value != "track" && value != "album" && value != "artist" {
+        let rep = axi_toolkit.pystr.repr(s)
+        fail plex_axi.errors.usage(
+            "--type must be one of track, album, artist, got $rep",
+            "BAD_TYPE",
+            ["Run the command again with `--type $default_val`"],
+        )
+    }
+    value
+}
+
+pub fn more_hint(command: str, total: u64, cap: u64, noun: str) -> str {
+    if total <= cap {
+        "Run `$command --limit $total` for all $total $noun"
+    } else {
+        "Run `$command --limit $cap` for the first $cap of $total $noun"
+    }
+}
+
+pub fn fields_flag(chosen: Option<str>) -> str {
+    match chosen {
+        .Some(c) => {
+            if c.is_empty() {
+                ""
+            } else {
+                let q = shlex_quote(c)
+                " --fields $q"
+            }
+        },
+        .None => "",
+    }
+}
+
+pub fn select_fields(
+    raw: Option<str>,
+    available: Vec<str>,
+    move default_cols: Vec<str>,
+) -> Vec<str> fails { axi_toolkit.errors.AxiError } {
+    let s = match raw {
+        .Some(v) => {
+            if v.is_empty() {
+                return default_cols
+            }
+            v
+        },
+        .None => return default_cols,
+    }
+    let wanted: Vec<str> = []
+    for part in s.split(",") {
+        let p = axi_toolkit.pystr.strip(part)
+        if !p.is_empty() {
+            wanted.push(move p)
+        }
+    }
+    if wanted.is_empty() {
+        return default_cols
+    }
+    let unknown: Vec<str> = []
+    for name in wanted {
+        if !available.contains(name) {
+            unknown.push(name.clone())
+        }
+    }
+    if !unknown.is_empty() {
+        let plural_s = if unknown.len() > 1u64 { "s" } else { "" }
+        let u_joined = std.text.join(unknown, ", ")
+        let a_joined = std.text.join(available, ", ")
+        fail plex_axi.errors.usage(
+            "unknown field$plural_s: $u_joined",
+            "UNKNOWN_FIELD",
+            ["available fields: $a_joined"],
+        )
+    }
+    wanted
+}
+
+/// Project rows (each a `Value.Object`) to the requested `fields` in order, missing -> `Null`.
+pub fn project(rows: Vec<axi_toolkit.toon.Value>, fields: Vec<str>) -> axi_toolkit.toon.Value {
+    let out: Vec<axi_toolkit.toon.Value> = []
+    for row in rows {
+        let entries: Vec<axi_toolkit.toon.Entry> = []
+        for col in fields {
+            let val: axi_toolkit.toon.Value = .Null
+            if row is .Object { entries: row_entries } {
+                for re in row_entries {
+                    if re.key == col {
+                        val = axi_toolkit.toon.Value.copy_val(re.value)
+                        break
+                    }
+                }
+            }
+            entries.push(axi_toolkit.toon.Entry { key: col.clone(), value: move val })
+        }
+        out.push(.Object { entries: move entries })
+    }
+    .Array { items: move out }
+}
+
+pub fn article(word: str) -> str {
+    if word.is_empty() {
+        return "a"
+    }
+    let c = std.text.ascii_lower(word.byte(0u64))
+    if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' {
+        "an"
+    } else {
+        "a"
+    }
+}
+
+pub fn plural(count: u64, singular: str) -> str {
+    if count == 1u64 {
+        "$count $singular"
+    } else {
+        "$count ${singular}s"
+    }
+}
+
+pub fn count_line(shown: u64, total: i64) -> str {
+    if total < 0i64 {
+        "$shown shown (this server did not report a total)"
+    } else {
+        "$shown of $total total"
+    }
+}
+
+pub fn describe_filters(described: Vec<plex_axi.toolkit.search.DescribedFilter>) -> str {
+    let parts: Vec<str> = []
+    for d in described {
+        parts.push("${d.field} ${d.operator} \"${d.value}\"")
+    }
+    std.text.join(parts, " ")
+}
+
+pub fn parse_pairs(pairs: Vec<str>, flag: str) -> Vec<(str, str)> fails { axi_toolkit.errors.AxiError } {
+    let out: Vec<(str, str)> = []
+    for pair in pairs {
+        let eq = (try pair.find("=")).ok()
+        let idx = match eq {
+            .Some(i) => i,
+            .None => {
+                let rep = axi_toolkit.pystr.repr(pair)
+                fail plex_axi.errors.usage(
+                    "$flag needs key=value, got $rep",
+                    "BAD_PAIR",
+                    ["Run the command again with `$flag type=10`"],
+                )
+            },
+        }
+        let key = axi_toolkit.pystr.strip(pair[0..idx])
+        let val = pair[idx + 1u64..pair.len()].clone()
+        if key.is_empty() {
+            let rep = axi_toolkit.pystr.repr(pair)
+            fail plex_axi.errors.usage(
+                "$flag needs key=value, got $rep",
+                "BAD_PAIR",
+                ["Run the command again with `$flag type=10`"],
+            )
+        }
+        // Overwrite existing key if present (dict semantics).
+        let replaced = for i in 0..out.len() {
+            if out[i].0 == key {
+                out[i] = (key.clone(), val.clone())
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            out.push((move key, move val))
+        }
+    }
+    out
+}

@@ -6,7 +6,11 @@
       "package-name": "plex-axi",
       "changelog-path": "CHANGELOG.md",
       "include-component-in-tag": false,
-      "extra-files": ["src/plex_axi/__init__.py"]
+      "extra-files": [
+        "src/plex_axi/__init__.py",
+        "blood/src/errors.blood",
+        "blood/package.blood"
+      ]
     }
   }
 }

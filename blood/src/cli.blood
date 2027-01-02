@@ -1,0 +1,822 @@
+/// Entry point: global flags, dispatch, help, left-out refusals, and the single error boundary.
+/// Matches `src/plex_axi/cli.py`.
+namespace plex_axi.cli
+
+pub fn command_order() -> Vec<str> {
+    [
+        "search",
+        "pick",
+        "genres",
+        "moods",
+        "styles",
+        "track",
+        "album",
+        "artist",
+        "similar",
+        "recent",
+        "playlist",
+        "rate",
+        "sessions",
+        "api",
+        "doctor",
+        "setup",
+        "skill",
+        "context",
+    ]
+}
+
+priv fn summary_for(name: str) -> str {
+    match name {
+        "search" => plex_axi.commands.search.command_spec().summary,
+        "pick" => plex_axi.commands.pick.command_spec().summary,
+        "genres" => plex_axi.commands.genres.command_for("genres").summary,
+        "moods" => plex_axi.commands.genres.command_for("moods").summary,
+        "styles" => plex_axi.commands.genres.command_for("styles").summary,
+        "track" => plex_axi.commands.item.command_for("track").summary,
+        "album" => plex_axi.commands.item.command_for("album").summary,
+        "artist" => plex_axi.commands.item.command_for("artist").summary,
+        "similar" => plex_axi.commands.similar.command_spec().summary,
+        "recent" => plex_axi.commands.recent.command_spec().summary,
+        "playlist" => plex_axi.commands.playlist.command_spec().summary,
+        "rate" => "Set or clear your rating on one track, album or artist",
+        "sessions" => plex_axi.commands.sessions.command_spec().summary,
+        "api" => plex_axi.commands.api.command_spec().summary,
+        "doctor" => plex_axi.commands.doctor.command_spec().summary,
+        "setup" => "Install, check or remove the session hooks that give an agent ambient context",
+        "skill" => "Write or verify the generated Agent Skill for this CLI",
+        "context" => plex_axi.commands.context.command_spec().summary,
+        _ => "",
+    }
+}
+
+priv fn command_for(name: str) -> Option<plex_axi.argspec.Command> {
+    match name {
+        "search" => .Some(plex_axi.commands.search.command_spec()),
+        "pick" => .Some(plex_axi.commands.pick.command_spec()),
+        "genres" => .Some(plex_axi.commands.genres.command_for("genres")),
+        "moods" => .Some(plex_axi.commands.genres.command_for("moods")),
+        "styles" => .Some(plex_axi.commands.genres.command_for("styles")),
+        "track" => .Some(plex_axi.commands.item.command_for("track")),
+        "album" => .Some(plex_axi.commands.item.command_for("album")),
+        "artist" => .Some(plex_axi.commands.item.command_for("artist")),
+        "similar" => .Some(plex_axi.commands.similar.command_spec()),
+        "recent" => .Some(plex_axi.commands.recent.command_spec()),
+        "playlist" => .Some(plex_axi.commands.playlist.command_spec()),
+        "sessions" => .Some(plex_axi.commands.sessions.command_spec()),
+        "api" => .Some(plex_axi.commands.api.command_spec()),
+        "doctor" => .Some(plex_axi.commands.doctor.command_spec()),
+        "context" => .Some(plex_axi.commands.context.command_spec()),
+        _ => .None,
+    }
+}
+
+// ------------------------------------------------------------------ Context
+
+pub struct Context {
+    pub mode: str
+    pub timeout: Option<f64>
+    pub section_name: Option<str>
+    priv cfg: Option<plex_axi.config.Config> = .None
+    priv srv: Option<plex_axi.plex.Server> = .None
+    priv sec: Option<plex_axi.music.Section> = .None
+}
+
+pub fn Context.new(mode: str, timeout: Option<f64>, move section_name: Option<str>) -> Context {
+    Context { mode: mode.clone(), timeout, section_name: move section_name }
+}
+
+pub fn Context.get_config(
+    mut ctx: Context,
+) -> plex_axi.config.Config needs { std.sys.Env, axi_toolkit.redact.Boundary } fails { axi_toolkit.errors.AxiError } {
+    if ctx.cfg is .Some(c) {
+        return plex_axi.config.Config {
+            base_url: c.base_url.clone(),
+            token: c.token.clone(),
+            timeout: c.timeout,
+        }
+    }
+    let loaded = plex_axi.config.load(ctx.timeout)?
+    plex_axi.output.register_secret(loaded.token)
+    let copy = plex_axi.config.Config {
+        base_url: loaded.base_url.clone(),
+        token: loaded.token.clone(),
+        timeout: loaded.timeout,
+    }
+    ctx.cfg = .Some(move loaded)
+    copy
+}
+
+pub fn Context.get_server(
+    mut ctx: Context,
+) -> plex_axi.plex.Server needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    if ctx.srv is .Some(s) {
+        return plex_axi.plex.Server {
+            base_url: s.base_url.clone(),
+            token: s.token.clone(),
+            timeout: s.timeout,
+            machine_identifier: s.machine_identifier.clone(),
+            friendly_name: s.friendly_name.clone(),
+            version: s.version.clone(),
+        }
+    }
+    let cfg = ctx.get_config()?
+    let connected = plex_axi.plex.connect(cfg)?
+    let copy = plex_axi.plex.Server {
+        base_url: connected.base_url.clone(),
+        token: connected.token.clone(),
+        timeout: connected.timeout,
+        machine_identifier: connected.machine_identifier.clone(),
+        friendly_name: connected.friendly_name.clone(),
+        version: connected.version.clone(),
+    }
+    ctx.srv = .Some(move connected)
+    copy
+}
+
+pub fn Context.get_section(
+    mut ctx: Context,
+) -> plex_axi.music.Section needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    if ctx.sec is .Some(s) {
+        return plex_axi.music.Section {
+            key: s.key.clone(),
+            title: s.title.clone(),
+            section_type: s.section_type.clone(),
+        }
+    }
+    let srv = ctx.get_server()?
+    let wanted: Option<str> = match ctx.section_name {
+        .Some(n) => if n.is_empty() { std.sys.Env.var(plex_axi.plex.SECTION_VAR) } else { .Some(n.clone()) },
+        .None => std.sys.Env.var(plex_axi.plex.SECTION_VAR),
+    }
+    let resolved = plex_axi.music.resolve_section(srv, wanted)?
+    let copy = plex_axi.music.Section {
+        key: resolved.key.clone(),
+        title: resolved.title.clone(),
+        section_type: resolved.section_type.clone(),
+    }
+    ctx.sec = .Some(move resolved)
+    copy
+}
+
+// ------------------------------------------------------------------ root help
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+pub fn render_root_help() -> str {
+    let order = command_order()
+    let names = std.text.join(order, ", ")
+    let lines: Vec<str> = [
+        "usage: plex-axi [command] [subcommand] [args] [flags]",
+        "description: ${plex_axi.commands.home.DESCRIPTION}",
+        "commands[${order.len() + 1u64}]:",
+        "  (none)=home, $names",
+        "flags[8]:",
+        "  --human (readable output), --json (raw JSON output, help included; not both),",
+        "  --timeout <seconds> (default 30),",
+        "  --section <title|key> (which music library),",
+        "  --debug (on stderr: the connection, every request path and query, the exact",
+        "    filter expression built, and the type of any error),",
+        "  --user <plex-user> (read as another account: admin only, and the one flag here",
+        "    that needs a plex.tv round-trip), --help, -v/--version",
+        "env[4]:",
+        "  PLEX_URL - the server's local address, e.g. http://plex.example.com:32400",
+        "  PLEX_TOKEN - a Plex access token; there is deliberately no --token flag",
+        "  PLEX_SECTION - default music library, when a server has more than one",
+        "  ${plex_axi.writes.ALLOW_VAR} - set to ${plex_axi.writes.ALLOW_VALUE} to allow `playlist` and `rate` to write; unset, they refuse",
+        "summaries[${order.len()}]:",
+    ]
+    let width: u64 = 0
+    for name in order {
+        if name.len() > width {
+            width = name.len()
+        }
+    }
+    for name in order {
+        let padded = pad_right(name, width)
+        let summ = summary_for(name)
+        lines.push("  $padded  $summ")
+    }
+    lines.push("note:")
+    lines.push("  plex-axi reads and diagnoses a music library, and can change two things in it:")
+    lines.push("  a rating and a playlist. Both are refused unless ${plex_axi.writes.ALLOW_VAR}=${plex_axi.writes.ALLOW_VALUE}")
+    lines.push("  is exported, and each still needs --write on the invocation; without --write")
+    lines.push("  they show the change and send nothing. Every other command only reads, and")
+    lines.push("  `api` refuses every method but GET. Each command's --help says which it is.")
+    lines.push("note:")
+    lines.push("  It has no play command and no concept of a speaker: it ends at a labelled media")
+    lines.push("  id and leaves dispatch to whatever owns the speakers. Video is out of scope by")
+    lines.push("  the same decision.")
+    lines.push("examples:")
+    lines.push("  plex-axi")
+    lines.push("  plex-axi search --artist 'Example Artist' --track 'Example Track'")
+    lines.push("  plex-axi search --genre Jazz --rated-min 4 --limit 10")
+    lines.push("  plex-axi pick --rated-min 4 --not-played-since 30d")
+    lines.push("  plex-axi genres")
+    lines.push("  plex-axi track 12345")
+    lines.push("  plex-axi similar 12345")
+    lines.push("  plex-axi playlist show 'Example Playlist'")
+    lines.push("  plex-axi doctor")
+    std.text.join(lines, "\n")
+}
+
+// ------------------------------------------------------------------ dispatch helpers
+
+priv fn alias_for(lowered: str) -> Option<str> {
+    match lowered {
+        "tracks" | "songs" | "song" => .Some("track"),
+        "albums" => .Some("album"),
+        "artists" => .Some("artist"),
+        "find" | "query" => .Some("search"),
+        "genre" => .Some("genres"),
+        "mood" => .Some("moods"),
+        "style" => .Some("styles"),
+        "health" | "status" => .Some("doctor"),
+        "now" | "playing" => .Some("sessions"),
+        "sonic" | "related" => .Some("similar"),
+        "playlists" => .Some("playlist"),
+        "shuffle" | "random" | "suggest" => .Some("pick"),
+        _ => .None,
+    }
+}
+
+priv fn out_of_scope_area(lowered: str) -> Option<str> {
+    match lowered {
+        "movie" | "movies" => .Some("movies"),
+        "show" | "shows" => .Some("shows"),
+        "episode" | "episodes" => .Some("episodes"),
+        "watchlist" => .Some("the watchlist"),
+        "scan" | "refresh" => .Some("server administration"),
+        "edit" => .Some("metadata editing"),
+        "play" | "pause" | "stop" | "next" | "volume" => .Some("playback"),
+        "client" | "clients" | "speaker" | "speakers" | "player" | "room" => .Some("clients and speakers"),
+        _ => .None,
+    }
+}
+
+priv fn is_singular_area(area: str) -> bool {
+    area == "playback"
+        || area == "the watchlist"
+        || area == "server administration"
+        || area == "metadata editing"
+}
+
+priv fn unknown_command(name: str) -> axi_toolkit.errors.AxiError {
+    let lowered = std.text.ascii_lower_str(name)
+    let order_str = std.text.join(command_order(), ", ")
+    if out_of_scope_area(lowered) is .Some(area) {
+        let verb = if is_singular_area(area) { "is" } else { "are" }
+        return plex_axi.errors.usage(
+            "plex-axi has no `$name` command: $area $verb deliberately out of scope",
+            "OUT_OF_SCOPE",
+            [
+                "This tool reads a music library and stops at a media id; it never dispatches playback",
+                "commands: $order_str",
+            ],
+        )
+    }
+    if alias_for(lowered) is .Some(sug) {
+        return plex_axi.errors.usage(
+            "unknown command: $name; use `$sug` instead",
+            "UNKNOWN_COMMAND",
+            ["Run `plex-axi $sug --help` for its flags"],
+        )
+    }
+    plex_axi.errors.usage(
+        "unknown command: $name",
+        "UNKNOWN_COMMAND",
+        [
+            "commands: $order_str",
+            "Run `plex-axi --help` for the full reference",
+        ],
+    )
+}
+
+priv fn refuse_left_out_command(name: str) -> axi_toolkit.errors.AxiError {
+    match name {
+        "rate" => plex_axi.errors.unsupported(
+            "`rate` is not available in the Blood build: this build is read-only",
+            [
+                "Use the Python `plex-axi` tool to set or clear ratings",
+                "Run `plex-axi track <rating_key>` to read an item's current rating",
+            ],
+        ),
+        "setup" => plex_axi.errors.unsupported(
+            "`setup` is not available in the Blood build: session hook installation stays in the Python tool",
+            [
+                "Use the Python `plex-axi setup hooks` command to install or manage session hooks",
+                "Run `plex-axi context` to inspect the ambient context document",
+            ],
+        ),
+        _ => plex_axi.errors.unsupported(
+            "`skill` is not available in the Blood build: Agent Skill generation stays in the Python tool",
+            [
+                "Use the Python `plex-axi skill` command to generate or check SKILL.md",
+                "Run `plex-axi --help` for the commands this build supports",
+            ],
+        ),
+    }
+}
+
+priv fn refuse_user_flag() -> axi_toolkit.errors.AxiError {
+    plex_axi.errors.unsupported(
+        "`--user` is not available in the Blood build: it requires a plex.tv round-trip over HTTPS, and Blood's TLS is unaudited",
+        [
+            "Use the Python `plex-axi --user '<plex-username>' <command>` tool when reading as another account",
+            "Drop `--user` to query the local Plex server directly over HTTP",
+        ],
+    )
+}
+
+priv struct SplitGlobals {
+    str_vals: Map<str, str> = Map.new()
+    missing_vals: Vec<str> = []
+    bool_vals: Map<str, bool> = Map.new()
+    rest: Vec<str> = []
+}
+
+priv fn split_eq(token: str) -> (str, bool, str) {
+    match (try token.find("=")).ok() {
+        .Some(i) => (token[0..i].clone(), true, token[i + 1u64..token.len()].clone()),
+        .None => (token.clone(), false, ""),
+    }
+}
+
+priv fn split_globals(argv: Vec<str>) -> SplitGlobals {
+    let out = SplitGlobals {}
+    let index: u64 = 0
+    while index < argv.len() {
+        let token = argv[index]
+        if !token.starts_with("-") || token == "-" {
+            break
+        }
+        let sp = split_eq(token)
+        let name = sp.0
+        let has_inline = sp.1
+        let inline = sp.2
+        if plex_axi.argspec.is_value_global(name) {
+            let key = plex_axi.argspec.flag_key(name)
+            index += 1u64
+            if has_inline {
+                out.str_vals.insert(move key, move inline)
+            } else if index < argv.len() {
+                out.str_vals.insert(move key, argv[index].clone())
+                index += 1u64
+            } else {
+                out.missing_vals.push(move key)
+            }
+            continue
+        }
+        if plex_axi.argspec.is_global_flag(name) {
+            let key = plex_axi.argspec.flag_key(name)
+            out.bool_vals.insert(move key, true)
+            index += 1u64
+            continue
+        }
+        break
+    }
+    while index < argv.len() {
+        out.rest.push(argv[index].clone())
+        index += 1u64
+    }
+    out
+}
+
+priv fn prescan_mode(argv: Vec<str>) -> str {
+    let has_json = false
+    let has_human = false
+    for token in argv {
+        let name = split_eq(token).0
+        if name == "--json" { has_json = true }
+        if name == "--human" { has_human = true }
+    }
+    if has_json { return plex_axi.output.MODE_JSON }
+    if has_human { return plex_axi.output.MODE_HUMAN }
+    plex_axi.output.MODE_TOON
+}
+
+priv fn both_modes(argv: Vec<str>) -> bool {
+    let has_json = false
+    let has_human = false
+    for token in argv {
+        let name = split_eq(token).0
+        if name == "--json" { has_json = true }
+        if name == "--human" { has_human = true }
+    }
+    has_json && has_human
+}
+
+priv fn wants_version(bools: Map<str, bool>) -> bool {
+    (bools.lookup("version") ?? false)
+        || (bools.lookup("v") ?? false)
+        || (bools.lookup("V") ?? false)
+}
+
+priv fn help_requested(cmd: plex_axi.argspec.Command, argv: Vec<str>) -> bool {
+    let val_flags: Vec<str> = []
+    for sub in cmd.subs {
+        for f in sub.flags {
+            if f.takes_value() && !val_flags.contains(f.name) {
+                val_flags.push(f.name.clone())
+            }
+        }
+    }
+    let index: u64 = 0
+    while index < argv.len() {
+        let token = argv[index]
+        index += 1u64
+        let sp = split_eq(token)
+        let name = sp.0
+        let has_inline = sp.1
+        if (name == "--help" || name == "-h") && !has_inline {
+            return true
+        }
+        if (val_flags.contains(name) || plex_axi.argspec.is_value_global(name)) && !has_inline {
+            index += 1u64
+        }
+    }
+    false
+}
+
+priv fn pick_sub(
+    command: plex_axi.argspec.Command,
+    argv: Vec<str>,
+) -> (u64, Vec<str>) fails { axi_toolkit.errors.AxiError } {
+    if !argv.is_empty() && !argv[0].starts_with("-") {
+        if command.find(argv[0]) is .Some(idx) {
+            let tail: Vec<str> = []
+            for i in 1..argv.len() {
+                tail.push(argv[i].clone())
+            }
+            return (idx, move tail)
+        }
+        // Check _unknown_sub: >1 sub and default sub takes no positionals
+        if command.subs.len() >= 2u64 {
+            if command.default_sub is .Some(def_name) {
+                if command.find(def_name) is .Some(def_idx) {
+                    if command.subs[def_idx].args.is_empty() {
+                        let sigs: Vec<str> = []
+                        for s in command.subs {
+                            sigs.push(s.signature())
+                        }
+                        let sig_str = std.text.join(sigs, ", ")
+                        let rep = axi_toolkit.pystr.repr(argv[0])
+                        fail plex_axi.errors.usage(
+                            "unknown subcommand $rep for `${command.name}`",
+                            "UNKNOWN_SUBCOMMAND",
+                            [
+                                "subcommands: $sig_str",
+                                "Run `plex-axi ${command.name} $def_name` for the default one",
+                                "Run `plex-axi ${command.name} --help` for what each takes",
+                            ],
+                        )
+                    }
+                }
+            }
+        }
+        if command.default_sub.is_none() {
+            let sigs: Vec<str> = []
+            for s in command.subs {
+                sigs.push(s.signature())
+            }
+            let sig_str = std.text.join(sigs, ", ")
+            let lines: Vec<str> = ["subcommands: $sig_str"]
+            if command_order().contains(argv[0]) {
+                lines.push("`${argv[0]}` is a command of its own: run `plex-axi ${argv[0]}`")
+            }
+            lines.push("Run `plex-axi ${command.name} --help` for what each takes")
+            let rep = axi_toolkit.pystr.repr(argv[0])
+            fail plex_axi.errors.usage(
+                "unknown subcommand $rep for `${command.name}`",
+                "UNKNOWN_SUBCOMMAND",
+                lines,
+            )
+        }
+    }
+    if command.default_sub is .Some(def_name) {
+        if command.find(def_name) is .Some(idx) {
+            return (idx, argv.clone())
+        }
+    }
+    let names: Vec<str> = []
+    for s in command.subs {
+        names.push(s.name.clone())
+    }
+    let n_str = std.text.join(names, ", ")
+    fail plex_axi.errors.usage(
+        "`${command.name}` needs a subcommand",
+        "MISSING_SUBCOMMAND",
+        [
+            "subcommands: $n_str",
+            "Run `plex-axi ${command.name} --help` for the full reference",
+        ],
+    )
+}
+
+priv fn resolve_timeout(
+    raw: Option<str>,
+    missing: bool,
+) -> Option<f64> fails { axi_toolkit.errors.AxiError } {
+    if missing {
+        fail plex_axi.errors.usage(
+            "--timeout needs a value",
+            "BAD_TIMEOUT",
+            ["Run `plex-axi --timeout 60 <command>`"],
+        )
+    }
+    let s = match raw {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let parsed = (try std.num.parse_f64(axi_toolkit.pystr.strip(s))).ok()
+    let val = match parsed {
+        .Some(v) => {
+            if std.f64.is_nan(v) || std.f64.is_infinite(v) {
+                let rep = axi_toolkit.pystr.repr(s)
+                fail plex_axi.errors.usage(
+                    "--timeout needs a number of seconds, got $rep",
+                    "BAD_TIMEOUT",
+                    ["Run `plex-axi --timeout 60 <command>`"],
+                )
+            }
+            v
+        },
+        .None => {
+            let rep = axi_toolkit.pystr.repr(s)
+            fail plex_axi.errors.usage(
+                "--timeout needs a number of seconds, got $rep",
+                "BAD_TIMEOUT",
+                ["Run `plex-axi --timeout 60 <command>`"],
+            )
+        },
+    }
+    if val <= 0.0 {
+        let g = plex_axi.errors.fmt_g(val)
+        fail plex_axi.errors.usage(
+            "--timeout must be greater than 0, got $g",
+            "BAD_TIMEOUT",
+            ["Run `plex-axi --timeout 60 <command>`"],
+        )
+    }
+    .Some(val)
+}
+
+priv fn resolve_section(
+    move raw: Option<str>,
+    missing: bool,
+) -> Option<str> fails { axi_toolkit.errors.AxiError } {
+    if missing {
+        fail plex_axi.errors.usage(
+            "--section needs a value",
+            "BAD_SECTION",
+            [
+                "Run `plex-axi --section 'Example Music' <command>`",
+                "Run `plex-axi doctor` to see the music libraries this server has",
+            ],
+        )
+    }
+    raw
+}
+
+priv fn write_help(
+    text: str,
+    mode: str,
+) needs { std.sys.Stdio, axi_toolkit.redact.Boundary } {
+    if mode == plex_axi.output.MODE_JSON {
+        let doc = plex_axi.output.Document.new()
+        doc.push_val("help", axi_toolkit.toon.Value.str_array(text.split("\n")))
+        plex_axi.output.write(doc, mode)
+    } else {
+        plex_axi.output.write_text(text)
+    }
+}
+
+priv fn error_document(exc: axi_toolkit.errors.AxiError) -> plex_axi.output.Document {
+    let doc = plex_axi.output.Document.new()
+    doc.push_str("error", exc.message)
+    if exc.code is .Some(c) {
+        if !c.is_empty() {
+            doc.push_str("code", c)
+        }
+    }
+    let hlines = plex_axi.errors.help_lines_for(exc)
+    if !hlines.is_empty() {
+        doc.push_help(hlines)
+    }
+    doc
+}
+
+priv fn dispatch_inner(
+    argv: Vec<str>,
+    mode_init: str,
+) -> (Option<plex_axi.output.Document>, str) needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let sg = split_globals(argv)
+    let mode = mode_init.clone()
+
+    if both_modes(argv) {
+        fail plex_axi.errors.usage(
+            "--json and --human ask for different output; pass one",
+            "CONFLICTING_FLAGS",
+            [
+                "Run the command again with `--json` for a parser, or `--human` for a person",
+                "With neither, output is TOON: the structured default an agent reads",
+            ],
+        )
+    }
+
+    if wants_version(sg.bool_vals) {
+        plex_axi.output.write_text(plex_axi.errors.VERSION)
+        return (.None, move mode)
+    }
+
+    // Refuse `--user` early if present as a leading global flag.
+    if sg.str_vals.lookup("user").is_some() || sg.missing_vals.contains("user") {
+        fail refuse_user_flag()
+    }
+
+    if sg.rest.is_empty() {
+        if (sg.bool_vals.lookup("help") ?? false) || (sg.bool_vals.lookup("h") ?? false) {
+            write_help(render_root_help(), mode)
+            return (.None, move mode)
+        }
+        let timeout = resolve_timeout(sg.str_vals.lookup("timeout"), sg.missing_vals.contains("timeout"))?
+        let section = resolve_section(move sg.str_vals.lookup("section"), sg.missing_vals.contains("section"))?
+        if sg.bool_vals.lookup("debug") ?? false {
+            plex_axi.output.set_debug(true)
+        }
+        let ctx = Context.new(mode, timeout, move section)
+        plex_axi.output.debug("command=home sub=home mode=$mode")
+        let doc = plex_axi.commands.home.run(mut ctx)
+        return (.Some(move doc), move mode)
+    }
+
+    let name = sg.rest[0]
+    if name == "rate" || name == "setup" || name == "skill" {
+        fail refuse_left_out_command(name)
+    }
+    if name == "home" {
+        fail unknown_command(name)
+    }
+    let command = match command_for(name) {
+        .Some(c) => move c,
+        .None => fail unknown_command(name),
+    }
+
+    let rest_after: Vec<str> = []
+    for i in 1..sg.rest.len() {
+        rest_after.push(sg.rest[i].clone())
+    }
+
+    if (sg.bool_vals.lookup("help") ?? false)
+        || (sg.bool_vals.lookup("h") ?? false)
+        || help_requested(command, rest_after)
+    {
+        write_help(plex_axi.argspec.render_command_help(command), mode)
+        return (.None, move mode)
+    }
+
+    let picked = pick_sub(command, rest_after)?
+    let sub = command.subs[picked.0]
+    let sub_name = sub.name.clone()
+
+    // Refuse playlist write subcommands before parsing or contacting any server.
+    if name == "playlist" && (sub_name == "create" || sub_name == "add" || sub_name == "remove" || sub_name == "delete") {
+        fail plex_axi.errors.unsupported(
+            "`playlist $sub_name` is not available in the Blood build: this build is read-only",
+            [
+                "Use the Python `plex-axi` tool for playlist edits and other writes",
+                "Run `plex-axi playlist list` or `plex-axi playlist show <title-or-key>` to read playlists here",
+            ],
+        )
+    }
+
+    if name == "context" && sub_name == "end" {
+        fail plex_axi.errors.unsupported(
+            "`context end` is not available in the Blood build: session-end capture stays in the Python tool",
+            [
+                "Use the Python `plex-axi context end` command as the session-end hook",
+                "Run `plex-axi context` to inspect the ambient context document",
+            ],
+        )
+    }
+
+    let parsed = plex_axi.argspec.parse(sub, picked.1, command)?
+
+    // Merge trailing globals parsed after the subcommand.
+    if parsed.globals_str.lookup("user").is_some() {
+        fail refuse_user_flag()
+    }
+    if parsed.globals_bool.lookup("json") ?? false {
+        mode = plex_axi.output.MODE_JSON
+    } else if parsed.globals_bool.lookup("human") ?? false {
+        mode = plex_axi.output.MODE_HUMAN
+    }
+    if wants_version(parsed.globals_bool) {
+        plex_axi.output.write_text(plex_axi.errors.VERSION)
+        return (.None, move mode)
+    }
+    if (sg.bool_vals.lookup("debug") ?? false) || (parsed.globals_bool.lookup("debug") ?? false) {
+        plex_axi.output.set_debug(true)
+    }
+
+    let raw_timeout: Option<str> = match parsed.globals_str.lookup("timeout") {
+        .Some(v) => .Some(move v),
+        .None => sg.str_vals.lookup("timeout"),
+    }
+    let raw_section: Option<str> = match parsed.globals_str.lookup("section") {
+        .Some(v) => .Some(move v),
+        .None => sg.str_vals.lookup("section"),
+    }
+    let timeout = resolve_timeout(raw_timeout, sg.missing_vals.contains("timeout") && parsed.globals_str.lookup("timeout").is_none())?
+    let section = resolve_section(move raw_section, sg.missing_vals.contains("section") && parsed.globals_str.lookup("section").is_none())?
+
+    let ctx = Context.new(mode, timeout, move section)
+    plex_axi.output.debug("command=$name sub=$sub_name mode=$mode")
+
+    let doc = match name {
+        "search" => plex_axi.commands.search.run(mut ctx, parsed)?,
+        "pick" => plex_axi.commands.pick.run(mut ctx, parsed)?,
+        "genres" | "moods" | "styles" => plex_axi.commands.genres.run(mut ctx, name, parsed)?,
+        "track" | "album" | "artist" => plex_axi.commands.item.run(mut ctx, name, parsed)?,
+        "similar" => plex_axi.commands.similar.run(mut ctx, parsed)?,
+        "recent" => plex_axi.commands.recent.run(mut ctx, parsed)?,
+        "playlist" => plex_axi.commands.playlist.run(mut ctx, sub_name, parsed)?,
+        "sessions" => plex_axi.commands.sessions.run(mut ctx, parsed)?,
+        "api" => plex_axi.commands.api.run(mut ctx, parsed)?,
+        "doctor" => plex_axi.commands.doctor.run(mut ctx),
+        "context" => plex_axi.commands.context.run(),
+        _ => fail unknown_command(name),
+    }
+    (.Some(move doc), move mode)
+}
+
+pub fn run_cli(
+    argv: Vec<str>,
+) -> u8 needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} {
+    plex_axi.output.register_plex_patterns()
+    let mode = prescan_mode(argv)
+    if argv.contains("--debug") {
+        plex_axi.output.set_debug(true)
+    }
+    let res = try dispatch_inner(argv, mode)
+    match res {
+        .Ok(pair) => {
+            let out_mode = pair.1
+            match pair.0 {
+                .None => 0u8,
+                .Some(doc) => {
+                    let exit = doc.exit_code ?? plex_axi.errors.EXIT_OK
+                    plex_axi.output.write(doc, out_mode)
+                    exit.to_u8()
+                },
+            }
+        },
+        .Err(exc) => {
+            let code_s = exc.code ?? ""
+            let exit = exc.exit_code()
+            let dbg_msg = if code_s.is_empty() {
+                "${exc.kind.name()} exit=$exit"
+            } else {
+                "${exc.kind.name()} $code_s exit=$exit"
+            }
+            plex_axi.output.debug(dbg_msg)
+            plex_axi.output.write(error_document(exc), mode)
+            exit.to_u8()
+        },
+    }
+}

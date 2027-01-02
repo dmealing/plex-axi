@@ -1,0 +1,167 @@
+/// `plex-axi recent` matching `src/plex_axi/commands/recent.py`.
+namespace plex_axi.commands.recent
+
+pub const DEFAULT_LIMIT: u64 = 20
+pub const MAX_LIMIT: u64 = 500
+
+pub fn command_spec() -> plex_axi.argspec.Command {
+    plex_axi.argspec.Command {
+        name: "recent",
+        summary: "List what was added to the music library most recently",
+        usage: "usage: plex-axi recent [--type album] [flags]",
+        default_sub: .Some("recent"),
+        subs: [
+            plex_axi.argspec.Sub {
+                name: "recent",
+                flags: [
+                    plex_axi.argspec.Flag {
+                        name: "--type",
+                        metavar: "<track|album|artist>",
+                        default_val: .Some("album"),
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--limit",
+                        metavar: "<n>",
+                        default_val: .Some("20"),
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--fields",
+                        metavar: "<a,b,c>",
+                        note: "replaces the default columns",
+                    },
+                ],
+                summary: "List recent additions",
+            },
+        ],
+        notes: [
+            "scoped to the music library: the server-wide recently-added list spans video too",
+            "dates are in this machine's local time zone, not the server's and not UTC",
+        ],
+        examples: [
+            "plex-axi recent",
+            "plex-axi recent --type track --limit 50",
+        ],
+    }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn added_span(rows: Vec<axi_toolkit.toon.Value>) -> str {
+    let dates: Vec<str> = []
+    for row in rows {
+        if row is .Object { entries } {
+            for e in entries {
+                if e.key == "added" {
+                    if e.value is .Str { value } {
+                        if !value.is_empty() {
+                            dates.push(value.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if dates.is_empty() {
+        return ""
+    }
+    dates.sort_by { a, b => cmp_str(a, b) }
+    let first = dates[0]
+    let last = dates[dates.len() - 1u64]
+    if first == last {
+        first.clone()
+    } else {
+        "$last back to $first"
+    }
+}
+
+pub fn run(
+    mut ctx: plex_axi.cli.Context,
+    parsed: plex_axi.argspec.Parsed,
+) -> plex_axi.output.Document needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let libtype = plex_axi.commands.common.parse_libtype(parsed.get_str("type"), "album")?
+    let limit = plex_axi.commands.common.parse_limit(parsed.get_str("limit"), DEFAULT_LIMIT, MAX_LIMIT)?
+    let server = ctx.get_server()?
+    let section = ctx.get_section()?
+
+    try {
+        plex_axi.music.ensure_meta(server, mut section)?
+    } catch {
+        err => fail plex_axi.plex.translate(err, "recently added ${libtype}s", []),
+    }
+
+    let path = "/library/sections/${section.key}/all"
+    let code = plex_axi.music.libtype_code(libtype)
+    let container = try {
+        server.query_container(
+            path,
+            [("includeGuids", "1"), ("sort", "$libtype.addedAt:desc"), ("type", move code)],
+            0u64,
+            limit,
+        )?
+    } catch {
+        err => fail plex_axi.plex.translate(err, "recently added ${libtype}s", []),
+    }
+
+    let items: Vec<plex_axi.plex.Element> = []
+    for child in move std.mem.take(mut container.children) {
+        if child.tag == "Track" || child.tag == "Directory" {
+            items.push(move child)
+        }
+    }
+
+    let rows = plex_axi.music.rows_for(libtype, items, server.machine_identifier)
+    let chosen = parsed.get_str("fields")
+    let fields = plex_axi.commands.common.select_fields(
+        chosen,
+        plex_axi.model.rows.available_fields(libtype),
+        move plex_axi.model.rows.default_fields(libtype),
+    )?
+    if libtype == "track" && chosen.is_none() {
+        fields = plex_axi.music.with_track_artist(move fields, rows)
+    }
+
+    let doc = plex_axi.output.Document.new()
+    doc.push_str("count", "${rows.len()} most recent")
+    doc.push_str("library", section.title)
+
+    if rows.is_empty() {
+        doc.push_str("${libtype}s", "0 ${libtype}s in this library")
+        doc.push_help(["Run `plex-axi doctor` to confirm the library has finished scanning"])
+        return doc
+    }
+
+    let span = added_span(rows)
+    if !span.is_empty() {
+        doc.push_str("added", span)
+    }
+    doc.push_val("${libtype}s", plex_axi.commands.common.project(rows, fields))
+
+    let ff = plex_axi.commands.common.fields_flag(chosen)
+    let carried = "--type $libtype$ff"
+    let next_lim = if limit * 5u64 < MAX_LIMIT { limit * 5u64 } else { MAX_LIMIT }
+    let lines: Vec<str> = [
+        "Run `plex-axi $libtype <key>` for what a row omits: when it was last played, its tags, and the durable guid",
+        "Run `plex-axi recent $carried --limit $next_lim` to look further back",
+    ]
+    if !fields.contains("added") {
+        lines.push("Run `plex-axi recent --type $libtype --fields key,title,added` for each row's date")
+    }
+    doc.push_help(lines)
+    doc
+}
