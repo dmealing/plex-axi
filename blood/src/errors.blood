@@ -2,7 +2,7 @@
 namespace plex_axi.errors
 
 pub const TOOL: str = "plex-axi"
-pub const VERSION: str = "0.9.1"
+pub const VERSION: str = "0.9.1" // x-release-please-version
 
 pub const EXIT_OK: i32 = axi_toolkit.errors.EXIT_OK
 pub const EXIT_ERROR: i32 = axi_toolkit.errors.EXIT_ERROR

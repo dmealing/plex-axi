@@ -716,6 +716,16 @@ priv fn dispatch_inner(
         )
     }
 
+    if name == "context" && sub_name == "end" {
+        fail plex_axi.errors.unsupported(
+            "`context end` is not available in the Blood build: session-end capture stays in the Python tool",
+            [
+                "Use the Python `plex-axi context end` command as the session-end hook",
+                "Run `plex-axi context` to inspect the ambient context document",
+            ],
+        )
+    }
+
     let parsed = plex_axi.argspec.parse(sub, picked.1, command)?
 
     // Merge trailing globals parsed after the subcommand.
@@ -760,7 +770,7 @@ priv fn dispatch_inner(
         "sessions" => plex_axi.commands.sessions.run(mut ctx, parsed)?,
         "api" => plex_axi.commands.api.run(mut ctx, parsed)?,
         "doctor" => plex_axi.commands.doctor.run(mut ctx),
-        "context" => plex_axi.commands.context.run(sub_name),
+        "context" => plex_axi.commands.context.run(),
         _ => fail unknown_command(name),
     }
     (.Some(move doc), move mode)

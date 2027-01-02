@@ -145,7 +145,10 @@ def main() -> int:
             capture_output=True,
             check=False,
         )
-        assert iso_proc.returncode == 0 and iso_proc.stdout.strip() == b"0.9.1", (
+        py_version = subprocess.run(
+            [str(py_bin), "--version"], capture_output=True, check=True
+        ).stdout.strip()
+        assert iso_proc.returncode == 0 and iso_proc.stdout.strip() == py_version, (
             f"isolated check failed: rc={iso_proc.returncode} out={iso_proc.stdout!r}"
         )
 

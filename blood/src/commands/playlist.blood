@@ -151,17 +151,6 @@ priv fn playlist_row(
     }
 }
 
-priv fn fold_case(s: str) -> str {
-    let out = ""
-    let i: u64 = 0
-    while i < s.len() {
-        let d = std.text.decode_char(s, i)
-        std.text.push_char(mut out, std.text.fold_char(d.c))
-        i += d.len
-    }
-    out
-}
-
 priv fn named_key(title: str) -> Option<str> {
     let wanted = axi_toolkit.pystr.strip(title)
     let r = plex_axi.toolkit.ids.parse_reference(wanted)
@@ -205,9 +194,9 @@ priv fn resolve_playlist(
             }
         }
     }
-    let w_fold = fold_case(wanted)
+    let w_fold = plex_axi.music.fold_case(wanted)
     for p in playlists {
-        let t = fold_case(axi_toolkit.pystr.strip(p.attr_or("title", "")))
+        let t = plex_axi.music.fold_case(axi_toolkit.pystr.strip(p.attr_or("title", "")))
         if t == w_fold {
             return p.copy_el()
         }

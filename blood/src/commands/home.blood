@@ -41,7 +41,13 @@ priv fn dedupe_lines(lines: Vec<str>) -> Vec<str> {
     out
 }
 
-priv fn counts_line(server: plex_axi.plex.Server, section: plex_axi.music.Section) -> str needs { http.Client } {
+priv fn counts_line(server: plex_axi.plex.Server, section: plex_axi.music.Section) -> str needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} {
     let items: Vec<(str, str)> = [("artist", "artists"), ("album", "albums"), ("track", "tracks")]
     let parts: Vec<str> = []
     let path = "/library/sections/${section.key}/all"
@@ -100,7 +106,14 @@ priv fn analysis_line(
 priv fn recent_rows(
     server: plex_axi.plex.Server,
     section: plex_axi.music.Section,
-) -> Vec<axi_toolkit.toon.Value> needs { http.Client, std.sys.Clock } {
+) -> Vec<axi_toolkit.toon.Value> needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+    std.sys.Clock,
+} {
     let path = "/library/sections/${section.key}/all"
     let res = try server.query_container(
         path,
@@ -130,7 +143,13 @@ priv fn recent_rows(
     out
 }
 
-priv fn playing_line(server: plex_axi.plex.Server) -> str needs { http.Client } {
+priv fn playing_line(server: plex_axi.plex.Server) -> str needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} {
     let res = try server.query_all("/status/sessions", [])
     let el = match res {
         .Ok(e) => move e,

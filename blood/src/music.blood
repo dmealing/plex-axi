@@ -73,6 +73,28 @@ priv fn cmp_str(a: str, b: str) -> Ordering {
     if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
 }
 
+pub fn lower_case(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        std.text.push_char(mut out, std.text.lower_char(d.c))
+        i += d.len
+    }
+    out
+}
+
+pub fn fold_case(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        std.text.push_char(mut out, std.text.fold_char(d.c))
+        i += d.len
+    }
+    out
+}
+
 priv fn bare_name(field_key: str) -> str {
     let i = field_key.len()
     while i > 0u64 {
@@ -146,9 +168,9 @@ pub fn resolve_section(
 
     if wanted is .Some(w) {
         if !w.is_empty() {
-            let w_low = std.text.ascii_lower_str(axi_toolkit.pystr.strip(w))
+            let w_low = lower_case(axi_toolkit.pystr.strip(w))
             for i in 0..music.len() {
-                if music[i].key == w || std.text.ascii_lower_str(music[i].title) == w_low {
+                if music[i].key == w || lower_case(music[i].title) == w_low {
                     return Section {
                         key: music[i].key.clone(),
                         title: music[i].title.clone(),
@@ -255,7 +277,13 @@ priv fn parse_meta(root: plex_axi.plex.Element) -> SectionMeta {
 pub fn ensure_meta(
     server: plex_axi.plex.Server,
     mut section: Section,
-) needs { http.Client } fails { plex_axi.plex.PlexError } {
+) needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { plex_axi.plex.PlexError } {
     if section.meta.is_some() {
         return
     }
@@ -379,9 +407,6 @@ priv fn field_type_for(section: Section, field: str, libtype: str) -> Option<str
     if name == "id" {
         return .Some("integer")
     }
-    if field == plex_axi.toolkit.search.PERFORMER_FIELD {
-        return .Some("string")
-    }
     if section.meta is .Some(m) {
         for t in m.types {
             if t.libtype == scope {
@@ -439,8 +464,17 @@ pub fn list_filter_choices(
     mut section: Section,
     field: str,
     libtype: str,
-) -> Vec<Choice> needs { http.Client } fails { plex_axi.plex.PlexError } {
+) -> Vec<Choice> needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { plex_axi.plex.PlexError } {
     ensure_meta(server, mut section)?
+    if !has_libtype(section, libtype) {
+        fail .NotFound { status: 404u16, reason: "Unknown libtype: $libtype", body: "" }
+    }
     let cache_key = "$libtype/$field"
     if section.choices_cache.lookup(cache_key) is .Some(cached) {
         return cached
@@ -750,36 +784,212 @@ priv fn split_pred_op(raw_field: str) -> (str, str) {
     (raw_field[0..end].clone(), raw_field[end..raw_field.len()].clone())
 }
 
+priv fn has_libtype(section: Section, libtype: str) -> bool {
+    if section.meta is .Some(m) {
+        for t in m.types {
+            if t.libtype == libtype {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn unknown_libtype(libtype: str) -> axi_toolkit.errors.AxiError {
+    plex_axi.errors.usage(
+        "this server's music library does not hold ${libtype}s",
+        "UNKNOWN_LIBTYPE",
+        ["Run the command again with `--type track`"],
+    )
+}
+
+priv fn unknown_filter_field(libtype: str, names: Vec<str>) -> axi_toolkit.errors.AxiError {
+    let lines: Vec<str> = []
+    if !names.is_empty() {
+        let listing = std.text.join(names, ", ")
+        lines.push("filter fields for $libtype: $listing")
+    }
+    lines.push("Run `plex-axi genres` (or `moods`, `styles`) to see the values it does offer")
+    plex_axi.errors.general(
+        "this server does not offer that filter for a $libtype",
+        "UNKNOWN_FILTER_FIELD",
+        lines,
+    )
+}
+
+priv fn advertised_field(section: Section, libtype: str, name: str) -> Option<MetaField> {
+    if section.meta is .Some(m) {
+        for t in m.types {
+            if t.libtype != libtype {
+                continue
+            }
+            for f in t.fields {
+                if bare_name(f.key) == name {
+                    return .Some(MetaField { key: f.key.clone(), title: f.title.clone(), field_type: f.field_type.clone() })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The field plexapi would filter on: the scope's own, else one another libtype advertises.
+priv fn resolve_field(
+    section: Section,
+    field: str,
+    libtype: str,
+    performer: bool,
+) -> MetaField fails { axi_toolkit.errors.AxiError } {
+    let sp = split_scope(field, libtype)
+    let scope = sp.0
+    let name = sp.1
+    if !has_libtype(section, scope) {
+        fail unknown_libtype(libtype)
+    }
+    if name == "id" {
+        return MetaField { key: "$scope.id", title: "Rating Key", field_type: "integer" }
+    }
+    if field == plex_axi.toolkit.search.PERFORMER_FIELD {
+        return MetaField { key: field.clone(), title: plex_axi.toolkit.search.PERFORMER_TITLE, field_type: "string" }
+    }
+    if advertised_field(section, scope, name) is .Some(f) {
+        return f
+    }
+    if section.meta is .Some(m) {
+        let i = m.types.len()
+        while i > 0u64 {
+            i -= 1u64
+            if m.types[i].libtype == scope {
+                continue
+            }
+            if advertised_field(section, m.types[i].libtype, name) is .Some(f) {
+                return f
+            }
+        }
+    }
+    let names = advertised_fields(section, scope)
+    if performer && scope == "track" && !names.contains("originalTitle") {
+        names.push("originalTitle")
+    }
+    fail unknown_filter_field(libtype, names)
+}
+
+priv fn check_operator(
+    section: Section,
+    field_type: str,
+    operator: str,
+) needs {
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let found = false
+    let known: Vec<str> = []
+    if section.meta is .Some(m) {
+        for ft in m.field_types {
+            if ft.name != field_type {
+                continue
+            }
+            found = true
+            for op in ft.operators {
+                if !known.contains(op.0) {
+                    known.push(op.0.clone())
+                }
+            }
+        }
+    }
+    if !found {
+        fail plex_axi.plex.translate(
+            .NotFound { status: 404u16, reason: "Unknown field type: $field_type", body: "" },
+            "the search results",
+            [],
+        )
+    }
+    if !known.contains(operator) {
+        let lines: Vec<str> = []
+        if !known.is_empty() {
+            let listing = std.text.join(known, ", ")
+            lines.push("operators for that field: $listing")
+        }
+        lines.push("This is a bug in plex-axi: it builds every comparison itself, so one this server rejects is a wrong assumption about Plex rather than a wrong argument")
+        lines.push("Report it at https://github.com/dmealing/plex-axi/issues")
+        fail plex_axi.errors.general(
+            "this server does not offer that comparison for that field",
+            "UNKNOWN_OPERATOR",
+            lines,
+        )
+    }
+}
+
+priv fn zone_offset_at(secs: i64) -> i64 needs { std.sys.Clock } {
+    let limit = 8_993_000_000i64
+    let held = if secs > limit { limit } else if secs < -limit { -limit } else { secs }
+    (try std.sys.Clock.zone_offset(std.time.Timestamp { ns: held * 1_000_000_000i64 })).ok() ?? 0i64
+}
+
+/// Epoch seconds of local midnight, resolved across clock changes as Python's `timestamp()` does.
+priv fn local_midnight(date: str) -> Option<i64> needs { std.sys.Clock } {
+    let year: i64 = (try std.num.parse_i64(date[0u64..4u64])).ok() ?? 0i64
+    if year < 1i64 {
+        return .None
+    }
+    // The calendar repeats every 400 years, so parse inside the nanosecond range and shift back.
+    let near = 1700i64 + (year + 300i64) % 400i64
+    let month_day = date[4u64..date.len()]
+    let ts = match (try std.time.parse_rfc3339("$near${month_day}T00:00:00Z")).ok() {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let wall = ts.ns / 1_000_000_000i64 + (year - near) / 400i64 * 146097i64 * 86400i64
+    let before = zone_offset_at(wall - 86400i64)
+    let after = zone_offset_at(wall + 86400i64)
+    if zone_offset_at(wall - before) != before && zone_offset_at(wall - after) == after {
+        return .Some(wall - after)
+    }
+    .Some(wall - before)
+}
+
 priv fn compile_pred(
     server: plex_axi.plex.Server,
     mut section: Section,
     libtype: str,
     pred: plex_axi.toolkit.search.Pred,
-) -> (str, str) needs { http.Client } fails { plex_axi.plex.PlexError } {
+    performer: bool,
+) -> (str, str) needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+    std.sys.Clock,
+} fails { axi_toolkit.errors.AxiError } {
     let sp = split_pred_op(pred.field)
-    let field = sp.0
-    let op = sp.1
-    let ftype = field_type_for(section, field, libtype) ?? ""
-    let wire_key = if op.is_empty() || op == "=" {
-        field.clone()
-    } else if op == "!=" || op == "!" {
-        "$field!"
-    } else if op == ">>=" || op == ">>" {
-        "$field>>"
-    } else if op == "<<=" || op == "<<" {
-        "$field<<"
-    } else {
-        "$field$op"
-    }
+    let field = resolve_field(section, sp.0, libtype, performer)?
+    let operator = if sp.1.ends_with("=") { sp.1.clone() } else { "${sp.1}=" }
+    check_operator(section, field.field_type, operator)?
+    let suffix = operator[0..operator.len() - 1u64]
+    let wire_key = "${field.key}$suffix"
 
     let resolved: Vec<str> = []
-    if ftype == "tag" {
-        let scope_name = split_scope(field, libtype)
-        let choices = list_filter_choices(server, mut section, scope_name.1, scope_name.0)?
+    if field.field_type == "tag" {
+        let scoped = split_scope(field.key, libtype)
+        let offered = advertised_filters(section, scoped.0)
+        if !offered.contains(scoped.1) {
+            if scoped.0 == "artist" || scoped.0 == "track" {
+                offered.push("label")
+            }
+            fail unknown_filter_field(libtype, offered)
+        }
+        let choices = try {
+            list_filter_choices(server, mut section, scoped.1, scoped.0)?
+        } catch {
+            err => fail plex_axi.plex.translate(err, "the search results", []),
+        }
         for v in pred.values {
-            let v_low = std.text.ascii_lower_str(v)
+            let v_low = lower_case(v)
             let matched = for c in choices {
-                if std.text.ascii_lower_str(c.title) == v_low || c.key == v {
+                if lower_case(c.title) == v_low || lower_case(c.key) == v_low {
                     break c.key.clone()
                 }
             } else {
@@ -787,12 +997,20 @@ priv fn compile_pred(
             }
             resolved.push(move matched)
         }
-    } else if ftype == "date" {
+    } else if field.field_type == "date" {
         for v in pred.values {
-            if plex_axi.toolkit.search.is_relative_date(v) && !v.starts_with("-") {
+            if plex_axi.toolkit.search.is_relative_date(v) {
                 resolved.push("-$v")
+            } else if local_midnight(v) is .Some(secs) {
+                let s = ""
+                std.text.push_i64(mut s, secs)
+                resolved.push(move s)
             } else {
-                resolved.push(v.clone())
+                fail plex_axi.plex.translate(
+                    .ApiStatus { status: 0u16, reason: "the server refused the request", body: "" },
+                    "the search results",
+                    [],
+                )
             }
         }
     } else {
@@ -847,7 +1065,7 @@ priv fn validate_and_format_sort(
 priv fn verify_grouping(items: Vec<plex_axi.plex.Element>) -> str {
     let seen: Vec<str> = []
     for item in items {
-        let t = std.text.ascii_lower_str(item.attr_or("title", ""))
+        let t = fold_case(item.attr_or("title", ""))
         if seen.contains(t) {
             return "$GROUP_BY_TITLE (asked for, but this server returned repeated titles)"
         }
@@ -872,6 +1090,7 @@ pub fn run_search(
     std.sys.Env,
     std.sys.Stdio,
     axi_toolkit.redact.Boundary,
+    std.sys.Clock,
 } fails { axi_toolkit.errors.AxiError } {
     try {
         ensure_meta(server, mut section)?
@@ -879,43 +1098,57 @@ pub fn run_search(
         err => fail plex_axi.plex.translate(err, "the search results", []),
     }
 
-    let pairs: Vec<(str, str)> = [("includeGuids", "1")]
-    if !title.is_empty() {
-        pairs.push(("title", std.text.join(title, ",")))
-    }
-    if sort is .Some(s) {
-        if !s.is_empty() {
-            let wire_sort = validate_and_format_sort(section, libtype, s)?
-            pairs.push(("sort", move wire_sort))
-        }
-    }
-    pairs.push(("type", libtype_code(libtype)))
     let grouped = if group { GROUP_BY_TITLE } else { "" }
-    if !grouped.is_empty() {
-        pairs.push(("group", grouped.clone()))
+    if group && !has_libtype(section, libtype) {
+        fail unknown_libtype(libtype)
     }
 
+    let performer = false
+    for grp in or_groups {
+        for p in grp {
+            if p.field == plex_axi.toolkit.search.PERFORMER_FIELD {
+                performer = true
+            }
+        }
+    }
+
+    let title_filter: Option<(str, str)> = if title.len() > 1u64 {
+        .Some(compile_pred(server, mut section, libtype, plex_axi.toolkit.search.Pred { field: "title", values: title.clone() }, performer)?)
+    } else {
+        .None
+    }
     let compiled_plain: Vec<(str, str)> = []
     for p in plain_preds {
-        let kv = try {
-            compile_pred(server, mut section, libtype, p)?
-        } catch {
-            err => fail plex_axi.plex.translate(err, "the search results", []),
-        }
-        compiled_plain.push(move kv)
+        compiled_plain.push(compile_pred(server, mut section, libtype, p, performer)?)
     }
     let compiled_ors: Vec<Vec<(str, str)>> = []
     for grp in or_groups {
         let g_out: Vec<(str, str)> = []
         for p in grp {
-            let kv = try {
-                compile_pred(server, mut section, libtype, p)?
-            } catch {
-                err => fail plex_axi.plex.translate(err, "the search results", []),
-            }
-            g_out.push(move kv)
+            g_out.push(compile_pred(server, mut section, libtype, p, performer)?)
         }
         compiled_ors.push(move g_out)
+    }
+
+    let pairs: Vec<(str, str)> = [("includeGuids", "1")]
+    if sort is .Some(s) {
+        if !s.is_empty() {
+            if !has_libtype(section, libtype) {
+                fail unknown_libtype(libtype)
+            }
+            let wire_sort = validate_and_format_sort(section, libtype, s)?
+            pairs.push(("sort", move wire_sort))
+        }
+    }
+    if title.len() == 1u64 {
+        pairs.push(("title", title[0].clone()))
+    }
+    pairs.push(("type", libtype_code(libtype)))
+    if !grouped.is_empty() {
+        pairs.push(("group", grouped.clone()))
+    }
+    if title_filter is .Some(kv) {
+        pairs.push((kv.0.clone(), kv.1.clone()))
     }
 
     let need_outer_and = (!compiled_plain.is_empty() && !compiled_ors.is_empty()) || compiled_ors.len() > 1u64
@@ -956,7 +1189,8 @@ pub fn run_search(
     }
 
     let path = "/library/sections/${section.key}/all"
-    plex_axi.output.debug("search key: $path")
+    let key = plex_axi.plex.build_url("", path, pairs)
+    plex_axi.output.debug("search key: $key")
 
     let count_el = try {
         server.query_container(path, pairs, 0u64, 0u64)?

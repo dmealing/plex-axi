@@ -38,22 +38,33 @@ scripts/ci-local.sh --only bloodlint --only bloodtest
 
 ### Byte-for-byte parity
 
-**251 / 251 cases passed, 0 failed.** Every reading command (`home`, `search`, `pick`,
+**265 / 265 cases passed, 0 failed.** Every reading command (`home`, `search`, `pick`,
 `genres`, `moods`, `styles`, `track`, `album`, `artist`, `similar`, `recent`, `playlist`
 `list`/`show`, `sessions`, `api`, `doctor`, `context`) is run beside the Python tool
 against a single `127.0.0.1` stand-in server serving the repository's existing test
 fixtures (`tests/conftest.py`, `tests/support.py`), comparing stdout, stderr, exit status,
-and HTTP request paths and queries (with Blood making no more requests than Python):
+and HTTP request paths and queries (with Blood making no more requests than Python). Two
+things are allowed to differ:
 
-- **159 live parity cases:** normal calls, empty results, `--json`, `--human`, bad flags,
+- Where a document names the tool's own executable, each tool's path is replaced with the
+  same placeholder before comparing.
+- Python's `plexapi` discovery requests, `/library` and a section's `/collections`, are the
+  only requests Blood may omit.
+
+The cases:
+
+- **170 live parity cases:** normal calls, empty results, `--json`, `--human`, bad flags,
   not-found lookups, server capability variants (`spartan`, `date_only`, `ungrouping`,
-  `no_analysis`, `multi_section`, `no_music`, `perf_ignored`), and connection errors
+  `no_analysis`, `multi_section`, `no_music`, `perf_ignored`), unadvertised filter fields and
+  operators, absolute dates in non-UTC time zones, non-ASCII case folding, and connection errors
   (wrong token, expired token, refused connection, timeout, 503, 404 on `/`, empty 200,
   HTML 200).
-- **77 reading-command golden files** from `tests/golden/`.
-- **12 refusal cases** for left-out commands and flags.
-- **3 token-hygiene cases** asserting the token never appears in stdout, stderr, or
-  `--debug` logs.
+- **77 reading-command golden files** from `tests/golden/`. One sentence of `context --help`
+  is replaced in the expected text, because Blood leaves `context end` out.
+- **13 refusal cases** for left-out commands and flags.
+- **5 token-hygiene cases** asserting the token never appears in stdout, stderr, or
+  `--debug` logs. Two also require the Python tool's search key and `api` request lines to
+  appear in Blood's `--debug` output.
 
 `blood/scripts/test-parity.py --self-test` verifies that a 1-byte difference on stdout
 fails the comparison.
@@ -80,10 +91,14 @@ The Python runtime-package total (5,577,809 bytes) sums the installed distributi
 ## What is left out
 
 Each of the following is refused cleanly with `code: UNSUPPORTED` (exit 2) before opening
-any connection:
+any connection, except `play` and `clients`:
 
 - **Writes:** `rate`, and `playlist create`, `playlist add`, `playlist remove`, `playlist delete`.
 - **Machine setup and skill generation:** `setup` (`hooks`, `status`, `remove`) and `skill`.
+- **Session-end capture:** `context end`. It is refused before anything is read from stdin.
+- **Playback:** `play` and `clients`. Blood has no playback gate, so with or without
+  `PLEX_AXI_ALLOW_PLAYBACK=true` each answers `code: OUT_OF_SCOPE` (exit 2), as the Python
+  tool does with the gate unset, and opens no connection.
 - **User switching (`--user`):** resolving a username to another account's server token
   requires an HTTPS round-trip to `plex.tv` with an admin token, and Blood's makers mark
   their pure-Blood TLS unaudited. The Blood binary therefore wires `tls.Disabled` and

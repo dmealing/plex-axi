@@ -18,32 +18,24 @@ pub fn command_spec() -> plex_axi.argspec.Command {
             },
             plex_axi.argspec.Sub {
                 name: "end",
-                summary: "Record what this session ran, from a session-end hook's payload on stdin",
+                summary: "Left out of this build",
             },
         ],
         notes: [
             "this is the document `plex-axi setup hooks` installs a SessionStart hook to print",
             "it reads the environment, the command table and the local session record only: no connection, no token, no server address, and it exits 0 whether or not this machine has a Plex server",
             "for the live library -- the server, its size, what arrived recently and what is playing -- run `plex-axi` with no arguments instead",
-            "`context end` is the session-end hook: it reads the hook's JSON payload on stdin, counts the plex-axi commands in the transcript it names -- command names only, never arguments -- and `context` then reports the last session in the same directory",
+            "`context end` is left out of the Blood build and refused as UNSUPPORTED; `context` still reports the last session the Python hook recorded in the same directory",
         ],
         examples: ["plex-axi context"],
     }
 }
 
-pub fn run(
-    sub: str,
-) -> plex_axi.output.Document needs {
+pub fn run() -> plex_axi.output.Document needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
 } {
-    if sub == "end" {
-        let doc = plex_axi.output.Document.new()
-        doc.push_str("recorded", "nothing")
-        doc.push_str("reason", "the hook payload names no transcript")
-        return doc
-    }
     let missing = plex_axi.config.missing_env_vars()
     let doc = plex_axi.output.Document.new()
     doc.push_str("bin", plex_axi.commands.home.executable_path())

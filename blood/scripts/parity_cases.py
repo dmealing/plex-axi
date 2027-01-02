@@ -45,6 +45,11 @@ class RefusalCase:
 #   multi_section - FakePlex(music_sections=2)
 #   no_music      - FakePlex with only the video library section
 #   perf_ignored  - FakePlex(performer_field="ignored")
+#   no_album_year   - FakePlex advertising no album.year field
+#   no_track_rating - FakePlex advertising no track.userRating field
+#   no_genre_filter - FakePlex offering no artist genre filter
+#   no_greater_than - filter metadata without the integer `>>=` operator
+#   accented        - the Jazz genre and the music section renamed with non-ASCII capitals
 #   wrong_token   - FakePlex rejecting TOKEN with 401 invalid
 #   expired_token - FakePlex rejecting TOKEN with 401 expired
 #   refused       - closed 127.0.0.1 port (ECONNREFUSED)
@@ -132,6 +137,32 @@ LIVE_PARITY_CASES: tuple[ParityCase, ...] = (
     ParityCase(
         "search-no-music-section", ("search", "--artist", "Example Artist"), server_mode="no_music"
     ),
+    # ---- filter fields and operators the server does not advertise ----
+    ParityCase("search-unknown-field", ("search", "--year", "1977"), server_mode="no_album_year"),
+    ParityCase(
+        "search-field-from-another-type",
+        ("search", "--rated-min", "4"),
+        server_mode="no_track_rating",
+    ),
+    ParityCase(
+        "search-unknown-tag-filter", ("search", "--genre", "Jazz"), server_mode="no_genre_filter"
+    ),
+    ParityCase("genres-unknown-filter", ("genres",), server_mode="no_genre_filter"),
+    ParityCase(
+        "search-unknown-operator", ("search", "--rated-min", "4"), server_mode="no_greater_than"
+    ),
+    ParityCase(
+        "search-query-spellings-sorted", ("search", "--query", "Don't", "--sort", "addedAt")
+    ),
+    # ---- case folding beyond ASCII ----
+    ParityCase(
+        "search-genre-non-ascii", ("search", "--genre", "électronique"), server_mode="accented"
+    ),
+    ParityCase(
+        "search-section-non-ascii",
+        ("--section", "éxample music", "search", "--artist", "Example Artist"),
+        server_mode="accented",
+    ),
     # ---- pick ----
     ParityCase("pick-normal", ("pick",)),
     ParityCase("pick-rated-min-limit", ("pick", "--rated-min", "4", "--limit", "2")),
@@ -152,6 +183,18 @@ LIVE_PARITY_CASES: tuple[ParityCase, ...] = (
         server_mode="spartan",
     ),
     ParityCase("pick-date-only", ("pick", "--not-played-since", "30d"), server_mode="date_only"),
+    ParityCase(
+        "pick-absolute-date",
+        ("pick", "--not-played-since", "2024-01-01"),
+        extra_env={"TZ": "America/New_York"},
+    ),
+    ParityCase(
+        "pick-absolute-date-only",
+        ("pick", "--not-played-since", "2023-11-15"),
+        server_mode="date_only",
+        extra_env={"TZ": "Asia/Tokyo"},
+    ),
+    ParityCase("pick-impossible-date", ("pick", "--not-played-since", "2024-13-45")),
     ParityCase("pick-ungrouping", ("pick", "--artist", "Example Artist"), server_mode="ungrouping"),
     # ---- genres / moods / styles ----
     ParityCase("genres-normal", ("genres",)),
@@ -328,6 +371,7 @@ REFUSAL_CASES: tuple[RefusalCase, ...] = (
     RefusalCase("refuse-playlist-add", ("playlist", "add", "501", "--key", "111")),
     RefusalCase("refuse-playlist-remove", ("playlist", "remove", "501", "--key", "111")),
     RefusalCase("refuse-playlist-delete", ("playlist", "delete", "501")),
+    RefusalCase("refuse-context-end", ("context", "end")),
     RefusalCase("refuse-setup-hooks", ("setup", "hooks")),
     RefusalCase("refuse-setup-status", ("setup", "status")),
     RefusalCase("refuse-setup-remove", ("setup", "remove")),
@@ -348,6 +392,19 @@ REFUSAL_CASES: tuple[RefusalCase, ...] = (
 EXCLUDED_GOLDEN_ENVS = frozenset({"writable", "playing", "writes-misset", "playback-misset"})
 EXCLUDED_GOLDEN_TOP = frozenset({"rate", "setup", "skill", "--user"})
 EXCLUDED_GOLDEN_PLAYLIST_SUBS = frozenset({"create", "add", "remove", "delete"})
+
+#: Sentences a Blood help page words differently because it leaves the feature out.
+GOLDEN_DEVIATIONS: dict[tuple[str, ...], tuple[tuple[str, str], ...]] = {
+    ("context", "--help"): (
+        (
+            "`context end` is the session-end hook: it reads the hook's JSON payload on stdin, "
+            "counts the plex-axi commands in the transcript it names -- command names only, never "
+            "arguments -- and `context` then reports the last session in the same directory",
+            "`context end` is left out of the Blood build and refused as UNSUPPORTED; `context` "
+            "still reports the last session the Python hook recorded in the same directory",
+        ),
+    ),
+}
 
 
 def is_reading_golden(environment: str, argv: tuple[str, ...]) -> bool:

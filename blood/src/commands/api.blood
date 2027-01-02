@@ -420,7 +420,15 @@ pub fn run(
     refuse_action(path)?
 
     let server = ctx.get_server()?
-    plex_axi.output.debug("$method $path")
+    let shown: Vec<str> = []
+    for p in query {
+        let k = axi_toolkit.pystr.repr(p.0)
+        let v = axi_toolkit.pystr.repr(p.1)
+        shown.push("$k: $v")
+    }
+    let joined = std.text.join(shown, ", ")
+    let query_shown = if query.is_empty() { "(none)" } else { "{$joined}" }
+    plex_axi.output.debug("$method $path query=$query_shown")
 
     let res = try server.query(path, query, [])
     let data = match res {

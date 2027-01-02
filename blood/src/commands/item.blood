@@ -168,7 +168,13 @@ priv fn build_media(
     item: plex_axi.plex.Element,
     key: str,
     check_files: bool,
-) -> axi_toolkit.toon.Value needs { http.Client } {
+) -> axi_toolkit.toon.Value needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} {
     let initial = collect_parts(item)
     if initial.0 == 0u64 {
         return .Object {
@@ -274,7 +280,13 @@ priv fn held_count(
     server: plex_axi.plex.Server,
     item: plex_axi.plex.Element,
     type_code: str,
-) -> axi_toolkit.toon.Value needs { http.Client } {
+) -> axi_toolkit.toon.Value needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} {
     let sec_id = item.attr("librarySectionID") ?? ""
     if sec_id.is_empty() {
         return .Str { value: "not reported by this server" }

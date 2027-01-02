@@ -226,7 +226,7 @@ priv fn reason_phrase(status: u16) -> str {
     }
 }
 
-priv fn build_url(base_url: str, path: str, pairs: Vec<(str, str)>) -> str {
+pub fn build_url(base_url: str, path: str, pairs: Vec<(str, str)>) -> str {
     let url = if path.starts_with("/") {
         "$base_url$path"
     } else {
@@ -251,7 +251,15 @@ priv fn send_get(
     path: str,
     pairs: Vec<(str, str)>,
     extra_headers: Vec<(str, str)>,
-) -> str needs { http.Client } fails { PlexError } {
+) -> str needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { PlexError } {
+    let request = build_url("", path, pairs)
+    plex_axi.output.debug("GET $request")
     let url = build_url(base_url, path, pairs)
     let ms_f = (if timeout_s > 0.001 { timeout_s } else { 0.001 }) * 1000.0
     let ms_raw = std.f64.round(ms_f).to_u64()
@@ -337,7 +345,13 @@ pub fn Server.query(
     path: str,
     pairs: Vec<(str, str)>,
     extra_headers: Vec<(str, str)>,
-) -> Element needs { http.Client } fails { PlexError } {
+) -> Element needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { PlexError } {
     let body = send_get(s.base_url, s.token, s.timeout, path, pairs, extra_headers)?
     parse_xml(body)?
 }
@@ -345,7 +359,13 @@ pub fn Server.query(
 pub fn Server.query_simple(
     s: Server,
     path: str,
-) -> Element needs { http.Client } fails { PlexError } {
+) -> Element needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { PlexError } {
     s.query(path, [], [])?
 }
 
@@ -355,7 +375,13 @@ pub fn Server.query_container(
     pairs: Vec<(str, str)>,
     start: u64,
     size: u64,
-) -> Element needs { http.Client } fails { PlexError } {
+) -> Element needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { PlexError } {
     let start_s = ""
     std.text.push_u64(mut start_s, start)
     let size_s = ""
@@ -373,12 +399,18 @@ pub fn Server.query_all(
     s: Server,
     path: str,
     pairs: Vec<(str, str)>,
-) -> Element needs { http.Client } fails { PlexError } {
-    let all = s.query_container(path, pairs.clone(), 0u64, PAGE_SIZE)?
+) -> Element needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { PlexError } {
+    let all = s.query_container(path, pairs, 0u64, PAGE_SIZE)?
     let total = all.total_or_size() ?? 0i64
     let start = PAGE_SIZE
     while start < total.to_u64() {
-        let page = s.query_container(path, pairs.clone(), start, PAGE_SIZE)?
+        let page = s.query_container(path, pairs, start, PAGE_SIZE)?
         if page.children.is_empty() {
             break
         }

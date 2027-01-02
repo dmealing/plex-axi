@@ -69,6 +69,28 @@ def _make_fake(mode: str) -> conftest.FakePlex:
         return conftest.FakePlex(spartan=True)
     if mode == "date_only":
         return conftest.FakePlex(fields=conftest.DATE_ONLY_FIELDS)
+    if mode == "no_album_year":
+        return conftest.FakePlex(fields=_without_fields("album.year"))
+    if mode == "no_track_rating":
+        return conftest.FakePlex(fields=_without_fields("track.userRating"))
+    if mode == "no_genre_filter":
+        fake = conftest.FakePlex()
+        fake.filters = {
+            **fake.filters,
+            "artist": [f for f in fake.filters["artist"] if f[0] != "genre"],
+        }
+        return fake
+    if mode == "no_greater_than":
+        fake = conftest.FakePlex()
+        fake._rewrites = [('<Operator key="&gt;&gt;=" title="is greater than"/>', "")]
+        return fake
+    if mode == "accented":
+        fake = conftest.FakePlex()
+        fake._rewrites = [
+            ('title="Jazz"', 'title="Électronique"'),
+            (f'title="{conftest.MUSIC_SECTION_TITLE}"', 'title="Éxample Music"'),
+        ]
+        return fake
     if mode == "ungrouping":
         return conftest.FakePlex(groupable=False)
     if mode == "no_analysis":
@@ -92,6 +114,13 @@ def _make_fake(mode: str) -> conftest.FakePlex:
         fake._special_mode = mode
         return fake
     raise ValueError(f"unknown server mode: {mode}")
+
+
+def _without_fields(field: str) -> dict[str, list]:
+    return {
+        libtype: [f for f in fields if f[0] != field]
+        for libtype, fields in conftest.SECTION_FIELDS.items()
+    }
 
 
 class StandInServer:
@@ -210,6 +239,8 @@ class StandInServer:
                     body = outer.fake.handle(
                         parts.path, query, headers, method=method, pairs=pairs, host="127.0.0.1"
                     )
+                    for old, new in getattr(outer.fake, "_rewrites", ()):
+                        body = body.replace(old, new)
                     self._send(200, body)
                 except conftest.PlexRefusal as refusal:
                     self._send(refusal.status, refusal.text)
@@ -245,6 +276,31 @@ class StandInServer:
             self._httpd.shutdown()
             self._httpd.server_close()
             self._httpd = None
+
+
+#: `--debug` runs: (id, server mode, argv, text marking the Python trace lines Blood must print too).
+HYGIENE_CHECKS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
+    ("hygiene:debug-normal", "default", ("--debug", "search", "--artist", "Example Artist"), ""),
+    (
+        "hygiene:debug-wrong-token",
+        "wrong_token",
+        ("--debug", "search", "--artist", "Example Artist"),
+        "",
+    ),
+    ("hygiene:api-myplex-account", "default", ("--debug", "api", "/myplex/account"), ""),
+    (
+        "hygiene:debug-search-filters",
+        "default",
+        ("--debug", "search", "--artist", "Example Artist", "--rated-min", "4", "--genre", "Jazz"),
+        "search key:",
+    ),
+    (
+        "hygiene:debug-api-query",
+        "default",
+        ("--debug", "api", "/library/sections/3/all", "--query", "type=10"),
+        "GET /library/sections/3/all query=",
+    ),
+)
 
 
 def _collapse_home(path: pathlib.Path) -> str:
@@ -430,15 +486,14 @@ def main() -> int:
         print(f"Refusal cases: {len(parity_cases.REFUSAL_CASES)}")
         for r in parity_cases.REFUSAL_CASES:
             print(f"  refuse:{r.id} {list(r.argv)}")
-        print("Token hygiene cases: 3")
-        print("  hygiene:debug-normal")
-        print("  hygiene:debug-wrong-token")
-        print("  hygiene:api-myplex-account")
+        print(f"Token hygiene cases: {len(HYGIENE_CHECKS)}")
+        for hid, *_ in HYGIENE_CHECKS:
+            print(f"  {hid}")
         total = (
             len(parity_cases.LIVE_PARITY_CASES)
             + len(reading_goldens)
             + len(parity_cases.REFUSAL_CASES)
-            + 3
+            + len(HYGIENE_CHECKS)
         )
         print(f"TOTAL: {total}")
         return 0
@@ -505,6 +560,9 @@ def main() -> int:
                     continue
                 golden_path = test_golden.GOLDEN / f"{slug}.txt"
                 expected_text = golden_path.read_text(encoding="utf-8")
+                for old, new in parity_cases.GOLDEN_DEVIATIONS.get(argv, ()):
+                    assert old in expected_text, f"stale golden deviation for {argv}"
+                    expected_text = expected_text.replace(old, new)
                 env_map = {
                     "default": "configured",
                     "unconfigured": "unconfigured",
@@ -551,20 +609,7 @@ def main() -> int:
                     passed += 1
 
         # 4. Token hygiene cases
-        hygiene_checks = [
-            (
-                "hygiene:debug-normal",
-                "default",
-                ("--debug", "search", "--artist", "Example Artist"),
-            ),
-            (
-                "hygiene:debug-wrong-token",
-                "wrong_token",
-                ("--debug", "search", "--artist", "Example Artist"),
-            ),
-            ("hygiene:api-myplex-account", "default", ("--debug", "api", "/myplex/account")),
-        ]
-        for hid, mode, argv in hygiene_checks:
+        for hid, mode, argv, traced in HYGIENE_CHECKS:
             if args.filter and args.filter not in hid:
                 continue
             with StandInServer(mode) as srv:
@@ -572,6 +617,13 @@ def main() -> int:
                 env = _env_for("configured", url, tmp)
                 out, err, _rc = _run_tool(blood_bin, argv, env, tmp)
                 combined = out.decode("utf-8", "replace") + "\n" + err.decode("utf-8", "replace")
+                wanted: list[str] = []
+                if traced:
+                    py_err = _run_tool(py_bin, argv, env, tmp)[1].decode("utf-8", "replace")
+                    wanted = [line for line in py_err.splitlines() if traced in line]
+                    assert wanted, f"Python printed no {traced!r} line for {hid}"
+                lines = err.decode("utf-8", "replace").splitlines()
+                missing = [line for line in wanted if line not in lines]
                 leaked = [
                     name
                     for name, secret in (
@@ -580,11 +632,11 @@ def main() -> int:
                     )
                     if secret in combined
                 ]
-                if leaked or not err:
+                if leaked or missing or not err:
                     failed.append(
                         (
                             hid,
-                            f"token hygiene failed: leaked={leaked}, stderr_empty={not err}",
+                            f"token hygiene failed: leaked={leaked}, missing={missing}, stderr_empty={not err}",
                         )
                     )
                 else:
