@@ -1,0 +1,557 @@
+/// `plex-axi pick` matching `src/plex_axi/commands/pick.py`.
+namespace plex_axi.commands.pick
+
+pub const DEFAULT_LIMIT: u64 = 10
+pub const RANDOM_SORT: str = "random"
+
+pub fn command_spec() -> plex_axi.argspec.Command {
+    plex_axi.argspec.Command {
+        name: "pick",
+        summary: "Choose tracks to play now, filtered and shuffled by the server",
+        usage: "usage: plex-axi pick [--rated-min <stars>] [--genre <name>] [flags]",
+        default_sub: .Some("pick"),
+        subs: [
+            plex_axi.argspec.Sub {
+                name: "pick",
+                summary: "Pick tracks to play now",
+                flags: [
+                    plex_axi.argspec.Flag {
+                        name: "--rated-min",
+                        metavar: "<stars>",
+                        note: "0-5 stars, the scale ratings print in; 0 filters nothing, so `--rated-min 0.5` is what asks for the rated ones",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--artist",
+                        metavar: "<name>",
+                        note: "the album artist, matched by word like `search --artist`; a compilation track is not found under its performer",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--genre",
+                        metavar: "<name>",
+                        note: "run `plex-axi genres` for this library's list",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--mood",
+                        metavar: "<name>",
+                        note: "run `plex-axi moods` for this library's list",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--style",
+                        metavar: "<name>",
+                        note: "run `plex-axi styles` for this library's list",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--not-played-since",
+                        metavar: "<period>",
+                        note: "e.g. 30d, 6mon, 2y; never-played tracks count as well, and the result says so if this server cannot include them",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--exclude-live",
+                        boolean: true,
+                        note: "drop pressings Plex tags Compilation or Live",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--limit",
+                        metavar: "<n>",
+                        default_val: .Some("10"),
+                        note: "how many to pick",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--fields",
+                        metavar: "<a,b,c>",
+                        note: "replaces the default columns; see `plex-axi search --help`",
+                    },
+                ],
+            },
+        ],
+        notes: [
+            "every filter is a Plex predicate evaluated server-side; anything this server does not offer is reported under `unapplied`, never applied client-side",
+            "the shuffle is the server's `sort=random` over the whole match set, not a shuffle of one page",
+            "identical titles are collapsed with Plex's own `group=title`, so one song does not fill the list from three pressings; with `--not-played-since` the row shown for a title may be a different pressing from the one that matched, and `pressings` says when that happened",
+            "ratings are stars (0-5) in and out, so a rating in a result can be passed back",
+        ],
+        examples: [
+            "plex-axi pick",
+            "plex-axi pick --rated-min 4 --limit 20",
+            "plex-axi pick --genre Jazz --not-played-since 30d --exclude-live",
+            "plex-axi pick --artist 'Example Artist' --mood mellow --limit 5",
+        ],
+    }
+}
+
+priv struct Asked {
+    stars: Option<f64>
+    artist: Option<str>
+    genre: Option<str>
+    mood: Option<str>
+    style: Option<str>
+    period: Option<str>
+    exclude_live: bool
+}
+
+priv struct UnappliedRow {
+    filter: str
+    reason: str
+    verify_never_played: bool
+}
+
+priv fn validate_asked(parsed: plex_axi.argspec.Parsed) -> Asked fails { axi_toolkit.errors.AxiError } {
+    let st: Option<f64> = match parsed.get_str("rated_min") {
+        .Some(raw) => if raw.is_empty() { .None } else { .Some(plex_axi.toolkit.search.parse_stars(raw, "--rated-min")?) },
+        .None => .None,
+    }
+    let art: Option<str> = match parsed.get_str("artist") {
+        .Some(raw) => if raw.is_empty() { .None } else { .Some(plex_axi.music.clean_text_flag(raw, "--artist")?) },
+        .None => .None,
+    }
+    let gen: Option<str> = match parsed.get_str("genre") {
+        .Some(v) => if v.is_empty() { .None } else { .Some(move v) },
+        .None => .None,
+    }
+    let md: Option<str> = match parsed.get_str("mood") {
+        .Some(v) => if v.is_empty() { .None } else { .Some(move v) },
+        .None => .None,
+    }
+    let sty: Option<str> = match parsed.get_str("style") {
+        .Some(v) => if v.is_empty() { .None } else { .Some(move v) },
+        .None => .None,
+    }
+    let per: Option<str> = match parsed.get_str("not_played_since") {
+        .Some(raw) => if raw.is_empty() { .None } else { .Some(plex_axi.toolkit.search.parse_relative_date(raw, "--not-played-since")?) },
+        .None => .None,
+    }
+    Asked {
+        stars: st,
+        artist: move art,
+        genre: move gen,
+        mood: move md,
+        style: move sty,
+        period: move per,
+        exclude_live: parsed.get_bool("exclude_live"),
+    }
+}
+
+priv fn echo_period(period: str) -> str {
+    if plex_axi.toolkit.search.is_relative_date(period) {
+        "-$period"
+    } else {
+        period.clone()
+    }
+}
+
+priv fn unit_seconds(unit: str) -> i64 {
+    match unit {
+        "s" => 1i64,
+        "m" => 60i64,
+        "h" => 3600i64,
+        "d" => 86400i64,
+        "w" => 604800i64,
+        "mon" => 2592000i64,
+        "y" => 31536000i64,
+        _ => 86400i64,
+    }
+}
+
+priv fn cutoff_epoch(period: str) -> Option<i64> needs { std.sys.Clock } {
+    if plex_axi.toolkit.search.is_relative_date(period) {
+        let i: u64 = 0
+        while i < period.len() && std.text.is_ascii_digit(period.byte(i)) {
+            i += 1u64
+        }
+        let cnt: i64 = (try std.num.parse_i64(period[0..i])).ok() ?? 0i64
+        let unit = period[i..period.len()]
+        let now_s = std.time.wall_ns() / 1_000_000_000i64
+        return .Some(now_s - cnt * unit_seconds(unit))
+    }
+    // YYYY-MM-DD at midnight UTC/local
+    let rfc = "${period}T00:00:00Z"
+    match (try std.time.parse_rfc3339(rfc)).ok() {
+        .Some(ts) => .Some(ts.ns / 1_000_000_000i64),
+        .None => .None,
+    }
+}
+
+priv fn played_inside(
+    items: Vec<plex_axi.plex.Element>,
+    period_opt: Option<str>,
+) -> u64 needs { std.sys.Clock } {
+    let period = match period_opt {
+        .Some(p) => p,
+        .None => return 0u64,
+    }
+    let cutoff = match cutoff_epoch(period) {
+        .Some(c) => c,
+        .None => return 0u64,
+    }
+    let inside: u64 = 0
+    for item in items {
+        if item.attr_i64("lastViewedAt") is .Some(ts) {
+            if ts > 0i64 && ts > cutoff {
+                inside += 1u64
+            }
+        }
+    }
+    inside
+}
+
+priv fn has_never_played_row(rows: Vec<axi_toolkit.toon.Value>) -> bool {
+    for row in rows {
+        if row is .Object { entries } {
+            for e in entries {
+                if e.key == "plays" {
+                    match e.value {
+                        .Int { value } => if value == 0i64 { return true },
+                        .Null => return true,
+                        _ => (),
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn row_key_str(row: axi_toolkit.toon.Value) -> str {
+    if row is .Object { entries } {
+        for e in entries {
+            if e.key == "key" {
+                if e.value is .Int { value } {
+                    let s = ""
+                    std.text.push_i64(mut s, value)
+                    return s
+                }
+            }
+        }
+    }
+    "<key>"
+}
+
+pub fn run(
+    mut ctx: plex_axi.cli.Context,
+    parsed: plex_axi.argspec.Parsed,
+) -> plex_axi.output.Document needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let limit = plex_axi.commands.common.parse_limit(parsed.get_str("limit"), DEFAULT_LIMIT, 500u64)?
+    let chosen = parsed.get_str("fields")
+    let fields = plex_axi.commands.common.select_fields(
+        chosen,
+        plex_axi.model.rows.available_fields("track"),
+        move plex_axi.model.rows.default_fields("track"),
+    )?
+    let asked = validate_asked(parsed)?
+
+    let server = ctx.get_server()?
+    let section = ctx.get_section()?
+
+    try {
+        plex_axi.music.ensure_meta(server, mut section)?
+    } catch {
+        err => fail plex_axi.plex.translate(
+            err,
+            "this library's filter metadata",
+            [
+                "`pick` reads the fields this server advertises before it builds a predicate, so that a filter it cannot honour is reported rather than applied in Python",
+                "Run `plex-axi doctor`: a library that has not finished scanning has no filter metadata yet",
+            ],
+        ),
+    }
+
+    let plain_preds: Vec<plex_axi.toolkit.search.Pred> = []
+    let or_groups: Vec<Vec<plex_axi.toolkit.search.Pred>> = []
+    let described: Vec<plex_axi.toolkit.search.DescribedFilter> = []
+    let unapplied: Vec<UnappliedRow> = []
+
+    if asked.stars is .Some(sv) {
+        if plex_axi.toolkit.search.rating_predicate("track", sv) is .Some(rp) {
+            if plex_axi.music.offers(section, "track.userRating", "track", false) {
+                let t_str = ""
+                std.text.push_i64(mut t_str, rp.threshold)
+                plain_preds.push(plex_axi.toolkit.search.Pred {
+                    field: move rp.field,
+                    values: [move t_str],
+                })
+                described.push(move rp.described)
+            } else {
+                unapplied.push(UnappliedRow {
+                    filter: "--rated-min",
+                    reason: "this server does not offer track.userRating as a track filter",
+                    verify_never_played: false,
+                })
+            }
+        }
+    }
+
+    if asked.genre is .Some(g) {
+        if plex_axi.music.offers(section, "artist.genre", "track", true) {
+            plain_preds.push(plex_axi.toolkit.search.Pred {
+                field: "artist.genre",
+                values: [g.clone()],
+            })
+            described.push(plex_axi.toolkit.search.describe_filter("artist.genre", "=", g))
+        } else {
+            unapplied.push(UnappliedRow {
+                filter: "--genre",
+                reason: "this server does not offer artist.genre as a track filter",
+                verify_never_played: false,
+            })
+        }
+    }
+
+    if asked.artist is .Some(art) {
+        if plex_axi.music.offers(section, "artist.title", "track", false) {
+            let variants = plex_axi.toolkit.matching.spellings(art)
+            plain_preds.push(plex_axi.toolkit.search.Pred {
+                field: "artist.title",
+                values: move variants,
+            })
+            described.push(plex_axi.toolkit.search.describe_filter(
+                "artist.title",
+                plex_axi.toolkit.matching.TEXT_OPERATOR,
+                art,
+            ))
+        } else {
+            unapplied.push(UnappliedRow {
+                filter: "--artist",
+                reason: "this server does not offer artist.title as a track filter",
+                verify_never_played: false,
+            })
+        }
+    }
+
+    if asked.mood is .Some(m) {
+        if plex_axi.music.offers(section, "track.mood", "track", true) {
+            plain_preds.push(plex_axi.toolkit.search.Pred {
+                field: "track.mood",
+                values: [m.clone()],
+            })
+            described.push(plex_axi.toolkit.search.describe_filter("track.mood", "=", m))
+        } else {
+            unapplied.push(UnappliedRow {
+                filter: "--mood",
+                reason: "this server does not offer track.mood as a track filter",
+                verify_never_played: false,
+            })
+        }
+    }
+
+    if asked.style is .Some(st) {
+        if plex_axi.music.offers(section, "artist.style", "track", true) {
+            plain_preds.push(plex_axi.toolkit.search.Pred {
+                field: "artist.style",
+                values: [st.clone()],
+            })
+            described.push(plex_axi.toolkit.search.describe_filter("artist.style", "=", st))
+        } else {
+            unapplied.push(UnappliedRow {
+                filter: "--style",
+                reason: "this server does not offer artist.style as a track filter",
+                verify_never_played: false,
+            })
+        }
+    }
+
+    if asked.period is .Some(period) {
+        let has_date = plex_axi.music.offers(section, "track.lastViewedAt", "track", false)
+        let has_plays = plex_axi.music.offers(section, "track.viewCount", "track", false)
+        if has_date && has_plays {
+            or_groups.push([
+                plex_axi.toolkit.search.Pred { field: "track.lastViewedAt<<", values: [period.clone()] },
+                plex_axi.toolkit.search.Pred { field: "track.viewCount", values: ["0"] },
+            ])
+            described.push(plex_axi.toolkit.search.describe_filter(
+                "track.lastViewedAt",
+                "is before, or never played",
+                echo_period(period),
+            ))
+        } else if has_date {
+            plain_preds.push(plex_axi.toolkit.search.Pred {
+                field: "track.lastViewedAt<<",
+                values: [period.clone()],
+            })
+            described.push(plex_axi.toolkit.search.describe_filter(
+                "track.lastViewedAt",
+                "is before",
+                echo_period(period),
+            ))
+            unapplied.push(UnappliedRow {
+                filter: "--not-played-since",
+                reason: "applied as a date only: this server does not offer track.viewCount, so never-played tracks could not be asked for explicitly",
+                verify_never_played: true,
+            })
+        } else if has_plays {
+            plain_preds.push(plex_axi.toolkit.search.Pred {
+                field: "track.viewCount",
+                values: ["0"],
+            })
+            described.push(plex_axi.toolkit.search.describe_filter(
+                "track.viewCount",
+                "is",
+                "0 (never played)",
+            ))
+            unapplied.push(UnappliedRow {
+                filter: "--not-played-since",
+                reason: "narrowed to never-played: this server does not offer track.lastViewedAt, so the period was not applied",
+                verify_never_played: false,
+            })
+        } else {
+            unapplied.push(UnappliedRow {
+                filter: "--not-played-since",
+                reason: "this server offers neither track.lastViewedAt nor track.viewCount",
+                verify_never_played: false,
+            })
+        }
+    }
+
+    if asked.exclude_live {
+        if plex_axi.music.offers(section, "album.subformat", "track", true) {
+            plain_preds.push(plex_axi.toolkit.search.Pred {
+                field: "album.subformat!",
+                values: ["Compilation", "Live"],
+            })
+            described.push(plex_axi.toolkit.search.describe_filter(
+                "album.subformat",
+                "is not",
+                "Compilation, Live",
+            ))
+        } else {
+            unapplied.push(UnappliedRow {
+                filter: "--exclude-live",
+                reason: "this server does not offer album.subformat as a track filter",
+                verify_never_played: false,
+            })
+        }
+    }
+
+    let sorts = plex_axi.music.advertised_sorts(section, "track")
+    let sort_opt: Option<str> = if sorts.contains(RANDOM_SORT) { .Some(RANDOM_SORT) } else { .None }
+    let shuffled = if sort_opt.is_some() {
+        "server-side (sort=$RANDOM_SORT)"
+    } else {
+        "no: this server does not advertise a random sort, so these are in its default order"
+    }
+
+    let result = plex_axi.music.run_search(
+        server,
+        mut section,
+        "track",
+        plain_preds,
+        or_groups,
+        [],
+        sort_opt,
+        limit,
+        true,
+    )?
+
+    let rows = plex_axi.music.rows_for("track", result.items, server.machine_identifier)
+    let labeled = plex_axi.music.label_filters(section, move described, "track")
+    if chosen.is_none() {
+        fields = plex_axi.music.with_track_artist(move fields, rows)
+    }
+
+    let resolved_unapplied: Vec<axi_toolkit.toon.Value> = []
+    for u in unapplied {
+        let reason = u.reason.clone()
+        if u.verify_never_played {
+            if has_never_played_row(rows) {
+                reason.push("; it returned never-played tracks anyway, so this server's date comparison includes them")
+            } else if !rows.is_empty() {
+                reason.push("; none of these rows is never-played, so whether this server's date comparison includes them is unconfirmed here")
+            } else {
+                reason.push("; nothing came back, so whether this server's date comparison includes never-played tracks could not be observed")
+            }
+        }
+        resolved_unapplied.push(.Object {
+            entries: [
+                axi_toolkit.toon.Entry { key: "filter", value: .Str { value: u.filter.clone() } },
+                axi_toolkit.toon.Entry { key: "reason", value: .Str { value: move reason } },
+            ],
+        })
+    }
+
+    let doc = plex_axi.output.Document.new()
+    doc.push_str("count", plex_axi.commands.common.count_line(rows.len(), result.total))
+    doc.push_str("shuffled", shuffled)
+    if !result.grouped.is_empty() {
+        doc.push_str("grouped", result.grouped)
+        let recent = played_inside(result.items, asked.period)
+        if recent > 0u64 {
+            doc.push_str(
+                "pressings",
+                "$recent of these rows show a pressing played inside the period: titles are collapsed (${plex_axi.music.GROUP_BY_TITLE}), the filter matched another pressing of the same title, and the server chose which one to show",
+            )
+        }
+    }
+    if !labeled.is_empty() {
+        let dvals: Vec<axi_toolkit.toon.Value> = []
+        for d in labeled {
+            dvals.push(d.to_value())
+        }
+        doc.push_val("filters", .Array { items: move dvals })
+    }
+    if asked.stars is .Some(sv) {
+        if sv == 0.0 {
+            doc.push_str("note", plex_axi.toolkit.search.RATED_MIN_ZERO_NOTE)
+        }
+    }
+    if !resolved_unapplied.is_empty() {
+        doc.push_val("unapplied", .Array { items: move resolved_unapplied })
+    }
+
+    if rows.is_empty() {
+        doc.push_str("tracks", "0 tracks matched every filter")
+        let elines: Vec<str> = []
+        if !unapplied.is_empty() {
+            elines.push("One filter did not run; see `unapplied` above before widening the others")
+        }
+        if asked.genre.is_some() {
+            elines.push("Run `plex-axi genres` for the genres this library actually uses")
+        }
+        if asked.mood.is_some() {
+            elines.push("Run `plex-axi moods` for the moods this library actually uses")
+        }
+        if asked.style.is_some() {
+            elines.push("Run `plex-axi styles` for the styles this library actually uses")
+        }
+        if asked.artist.is_some() {
+            elines.push("Run `plex-axi search --artist '<name>' --type artist` to check the spelling")
+        }
+        if asked.stars.is_some() {
+            elines.push("Run the same command with a lower `--rated-min`, or without it")
+        }
+        if asked.period.is_some() {
+            elines.push("Run the same command with a shorter `--not-played-since`, e.g. 7d")
+        }
+        elines.push("Run `plex-axi pick` with no filters to confirm the library answers at all")
+        doc.push_help(elines)
+        return doc
+    }
+
+    doc.push_val("tracks", plex_axi.commands.common.project(rows, fields))
+    if result.items.len() == 1u64 {
+        let item = result.items[0]
+        doc.push_val(
+            "item",
+            plex_axi.toolkit.ids.handoff(
+                server.machine_identifier,
+                item.attr_or("ratingKey", ""),
+                item.attr_or("guid", ""),
+            ),
+        )
+    }
+    let first_key = row_key_str(rows[0])
+    let hlines: Vec<str> = [
+        "Run `plex-axi track $first_key` for the first one's tags, analysis version and file details",
+        "Run `plex-axi similar $first_key` for tracks that sound like it",
+    ]
+    if result.total > rows.len().to_i64() {
+        hlines.push("Run the same command again for a different ${rows.len()} of ${result.total}")
+    }
+    doc.push_help(hlines)
+    doc
+}

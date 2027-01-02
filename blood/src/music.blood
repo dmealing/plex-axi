@@ -1,0 +1,1266 @@
+/// The music surface: section resolution, filter metadata, search execution, and row builders.
+/// Matches `src/plex_axi/music.py`.
+namespace plex_axi.music
+
+pub const GROUP_BY_TITLE: str = "title"
+
+// ------------------------------------------------------------------ metadata
+
+pub struct MetaField {
+    pub key: str
+    pub title: str
+    pub field_type: str
+}
+
+pub struct MetaFilter {
+    pub filter: str
+    pub key: str
+    pub title: str
+}
+
+pub struct MetaSort {
+    pub key: str
+    pub title: str
+    pub default_direction: str
+}
+
+pub struct MetaType {
+    pub libtype: str
+    pub fields: Vec<MetaField> = []
+    pub filters: Vec<MetaFilter> = []
+    pub sorts: Vec<MetaSort> = []
+}
+
+pub struct MetaFieldType {
+    pub name: str
+    pub operators: Vec<(str, str)> = []
+}
+
+pub struct SectionMeta {
+    pub types: Vec<MetaType> = []
+    pub field_types: Vec<MetaFieldType> = []
+}
+
+pub struct Choice {
+    pub key: str
+    pub title: str
+}
+
+pub struct Section {
+    pub key: str
+    pub title: str
+    pub section_type: str
+    pub meta: Option<SectionMeta> = .None
+    pub choices_cache: Map<str, Vec<Choice>> = Map.new()
+}
+
+pub fn libtype_code(libtype: str) -> str {
+    match libtype {
+        "artist" => "8",
+        "album" => "9",
+        _ => "10",
+    }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn bare_name(field_key: str) -> str {
+    let i = field_key.len()
+    while i > 0u64 {
+        i -= 1u64
+        if field_key.byte(i) == '.' {
+            return field_key[i + 1u64..field_key.len()].clone()
+        }
+    }
+    field_key.clone()
+}
+
+priv fn split_scope(field: str, default_scope: str) -> (str, str) {
+    let i = field.len()
+    while i > 0u64 {
+        i -= 1u64
+        if field.byte(i) == '.' {
+            return (field[0..i].clone(), field[i + 1u64..field.len()].clone())
+        }
+    }
+    (default_scope.clone(), field.clone())
+}
+
+// ------------------------------------------------------------------ resolve_section
+
+pub fn resolve_section(
+    server: plex_axi.plex.Server,
+    wanted: Option<str>,
+) -> Section needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let root = try {
+        server.query_simple("/library/sections")?
+    } catch {
+        err => fail plex_axi.plex.translate(err, "the library sections", []),
+    }
+
+    let music: Vec<Section> = []
+    let others_set: Vec<str> = []
+    for child in root.children {
+        if child.tag != "Directory" {
+            continue
+        }
+        let skey = child.attr_or("key", "")
+        let stitle = child.attr_or("title", "")
+        let stype = child.attr_or("type", "")
+        let label = "$stitle ($stype)"
+        if !others_set.contains(label) {
+            others_set.push(move label)
+        }
+        if stype == plex_axi.plex.MUSIC_SECTION_TYPE {
+            music.push(Section { key: move skey, title: move stitle, section_type: move stype })
+        }
+    }
+
+    if music.is_empty() {
+        others_set.sort_by { a, b => cmp_str(a, b) }
+        let others = if others_set.is_empty() { "none" } else { std.text.join(others_set, ", ") }
+        fail plex_axi.errors.general(
+            "this server has no music library",
+            "NO_MUSIC_SECTION",
+            [
+                "sections on this server: $others",
+                "plex-axi reads music only; a video library is deliberately out of scope",
+            ],
+        )
+    }
+
+    if wanted is .Some(w) {
+        if !w.is_empty() {
+            let w_low = std.text.ascii_lower_str(axi_toolkit.pystr.strip(w))
+            for i in 0..music.len() {
+                if music[i].key == w || std.text.ascii_lower_str(music[i].title) == w_low {
+                    return Section {
+                        key: music[i].key.clone(),
+                        title: music[i].title.clone(),
+                        section_type: music[i].section_type.clone(),
+                    }
+                }
+            }
+            let titles: Vec<str> = []
+            for s in music {
+                titles.push("${s.title} (key ${s.key})")
+            }
+            let joined = std.text.join(titles, ", ")
+            let rep = axi_toolkit.pystr.repr(w)
+            fail plex_axi.errors.general(
+                "no music library named $rep on this server",
+                "NO_SUCH_SECTION",
+                [
+                    "music libraries: $joined",
+                    "Pass `--section <title|key>` with one of those, or unset PLEX_SECTION",
+                ],
+            )
+        }
+    }
+
+    if music.len() > 1u64 {
+        let titles: Vec<str> = []
+        for s in music {
+            titles.push("${s.title} (key ${s.key})")
+        }
+        let joined = std.text.join(titles, ", ")
+        fail plex_axi.errors.general(
+            "this server has ${music.len()} music libraries; name the one to search",
+            "AMBIGUOUS_SECTION",
+            [
+                "music libraries: $joined",
+                "Pass `--section <title|key>`, or export PLEX_SECTION to set a default",
+            ],
+        )
+    }
+
+    Section {
+        key: music[0].key.clone(),
+        title: music[0].title.clone(),
+        section_type: music[0].section_type.clone(),
+    }
+}
+
+// ------------------------------------------------------------------ metadata loading
+
+priv fn parse_meta(root: plex_axi.plex.Element) -> SectionMeta {
+    let meta = SectionMeta {}
+    for child in root.children {
+        if child.tag != "Meta" {
+            continue
+        }
+        for node in child.children {
+            if node.tag == "Type" {
+                let lt = node.attr_or("type", "")
+                let fields: Vec<MetaField> = []
+                let filters: Vec<MetaFilter> = []
+                let sorts: Vec<MetaSort> = []
+                for sub in node.children {
+                    if sub.tag == "Field" {
+                        fields.push(MetaField {
+                            key: sub.attr_or("key", ""),
+                            title: sub.attr_or("title", ""),
+                            field_type: sub.attr_or("type", ""),
+                        })
+                    } else if sub.tag == "Filter" {
+                        filters.push(MetaFilter {
+                            filter: sub.attr_or("filter", ""),
+                            key: sub.attr_or("key", ""),
+                            title: sub.attr_or("title", ""),
+                        })
+                    } else if sub.tag == "Sort" {
+                        sorts.push(MetaSort {
+                            key: sub.attr_or("key", ""),
+                            title: sub.attr_or("title", ""),
+                            default_direction: sub.attr_or("defaultDirection", "asc"),
+                        })
+                    }
+                }
+                meta.types.push(MetaType {
+                    libtype: move lt,
+                    fields: move fields,
+                    filters: move filters,
+                    sorts: move sorts,
+                })
+            } else if node.tag == "FieldType" {
+                let name = node.attr_or("type", "")
+                let ops: Vec<(str, str)> = []
+                for op in node.children {
+                    if op.tag == "Operator" {
+                        ops.push((op.attr_or("key", ""), op.attr_or("title", "")))
+                    }
+                }
+                meta.field_types.push(MetaFieldType { name: move name, operators: move ops })
+            }
+        }
+    }
+    meta
+}
+
+pub fn ensure_meta(
+    server: plex_axi.plex.Server,
+    mut section: Section,
+) needs { http.Client } fails { plex_axi.plex.PlexError } {
+    if section.meta.is_some() {
+        return
+    }
+    let path = "/library/sections/${section.key}/all"
+    let el = server.query(
+        path,
+        [
+            ("includeMeta", "1"),
+            ("includeAdvanced", "1"),
+            ("X-Plex-Container-Start", "0"),
+            ("X-Plex-Container-Size", "0"),
+        ],
+        [],
+    )?
+    section.meta = .Some(parse_meta(el))
+}
+
+priv fn plexapi_extra_fields(libtype: str) -> Vec<str> {
+    let base: Vec<str> = ["guid", "id", "index", "lastRatedAt", "updatedAt", "group", "having"]
+    if libtype == "artist" {
+        base.push("label")
+    } else if libtype == "track" {
+        base.push("duration")
+        base.push("viewOffset")
+        base.push("label")
+        base.push("ratingCount")
+    }
+    base
+}
+
+pub fn advertised_fields(section: Section, libtype: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if section.meta is .Some(m) {
+        for t in m.types {
+            if t.libtype == libtype {
+                for f in t.fields {
+                    let b = bare_name(f.key)
+                    if !out.contains(b) {
+                        out.push(move b)
+                    }
+                }
+                for extra in plexapi_extra_fields(libtype) {
+                    if !out.contains(extra) {
+                        out.push(extra.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn advertised_filters(section: Section, libtype: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if section.meta is .Some(m) {
+        for t in m.types {
+            if t.libtype == libtype {
+                for f in t.filters {
+                    if !out.contains(f.filter) {
+                        out.push(f.filter.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn advertised_sorts(section: Section, libtype: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if section.meta is .Some(m) {
+        for t in m.types {
+            if t.libtype == libtype {
+                for s in t.sorts {
+                    if !out.contains(s.key) {
+                        out.push(s.key.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Built-in sort keys plexapi appends to every section's advertised sorts.
+priv fn plexapi_extra_sorts(libtype: str) -> Vec<str> {
+    let base: Vec<str> = ["guid", "id", "index", "summary", "tagline", "updatedAt"]
+    if libtype == "track" {
+        base.push("absoluteIndex")
+    }
+    base
+}
+
+pub fn all_sort_keys(section: Section, libtype: str) -> Vec<str> {
+    let out = advertised_sorts(section, libtype)
+    for k in plexapi_extra_sorts(libtype) {
+        if !out.contains(k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+pub fn offers(section: Section, field: str, libtype: str, tag: bool) -> bool {
+    let sp = split_scope(field, libtype)
+    let scope = sp.0
+    let name = sp.1
+    if !advertised_fields(section, scope).contains(name) {
+        return false
+    }
+    if !tag {
+        return true
+    }
+    advertised_filters(section, scope).contains(name)
+}
+
+priv fn field_type_for(section: Section, field: str, libtype: str) -> Option<str> {
+    let sp = split_scope(field, libtype)
+    let scope = sp.0
+    let name = sp.1
+    if name == "id" {
+        return .Some("integer")
+    }
+    if field == plex_axi.toolkit.search.PERFORMER_FIELD {
+        return .Some("string")
+    }
+    if section.meta is .Some(m) {
+        for t in m.types {
+            if t.libtype == scope {
+                for f in t.fields {
+                    if bare_name(f.key) == name {
+                        return .Some(f.field_type.clone())
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn operator_title(section: Section, field: str, libtype: str) -> str {
+    let ftype = field_type_for(section, field, libtype) ?? ""
+    if section.meta is .Some(m) {
+        for ft in m.field_types {
+            if ft.name == ftype {
+                for op in ft.operators {
+                    if op.0 == plex_axi.toolkit.search.BARE_OPERATOR {
+                        return op.1.clone()
+                    }
+                }
+            }
+        }
+    }
+    plex_axi.toolkit.search.BARE_OPERATOR
+}
+
+pub fn label_filters(
+    section: Section,
+    move described: Vec<plex_axi.toolkit.search.DescribedFilter>,
+    libtype: str,
+) -> Vec<plex_axi.toolkit.search.DescribedFilter> {
+    let out: Vec<plex_axi.toolkit.search.DescribedFilter> = []
+    for d in move described {
+        let op = if d.operator == plex_axi.toolkit.search.BARE_OPERATOR {
+            operator_title(section, d.field, libtype)
+        } else {
+            d.operator.clone()
+        }
+        out.push(plex_axi.toolkit.search.DescribedFilter {
+            field: move d.field,
+            operator: move op,
+            value: move d.value,
+        })
+    }
+    out
+}
+
+/// Fetch (and cache) the choices for one tag filter (`genre`, `style`, `mood`, `subformat`).
+pub fn list_filter_choices(
+    server: plex_axi.plex.Server,
+    mut section: Section,
+    field: str,
+    libtype: str,
+) -> Vec<Choice> needs { http.Client } fails { plex_axi.plex.PlexError } {
+    ensure_meta(server, mut section)?
+    let cache_key = "$libtype/$field"
+    if section.choices_cache.lookup(cache_key) is .Some(cached) {
+        return cached
+    }
+    let filter_path: Option<str> = .None
+    if section.meta is .Some(m) {
+        for t in m.types {
+            if t.libtype == libtype {
+                for f in t.filters {
+                    if f.filter == field {
+                        filter_path = .Some(f.key.clone())
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let path = match filter_path {
+        .Some(p) => move p,
+        .None => fail .ApiStatus { status: 400u16, reason: "Unknown filter field: $field", body: "" },
+    }
+    let el = server.query_simple(path)?
+    let choices: Vec<Choice> = []
+    for child in el.children {
+        if child.tag == "Directory" {
+            choices.push(Choice {
+                key: child.attr_or("key", ""),
+                title: child.attr_or("title", ""),
+            })
+        }
+    }
+    let ret: Vec<Choice> = []
+    for c in choices {
+        ret.push(Choice { key: c.key.clone(), title: c.title.clone() })
+    }
+    section.choices_cache.insert(move cache_key, move choices)
+    ret
+}
+
+pub fn sonic_analysis(
+    server: plex_axi.plex.Server,
+    section: Section,
+) -> Option<bool> needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} {
+    let path = plex_axi.toolkit.search.preferences_path(section.key)
+    let res = try server.query_simple(path)
+    let root = match res {
+        .Ok(el) => move el,
+        .Err(_) => {
+            plex_axi.output.debug("library preferences not read")
+            return .None
+        },
+    }
+    for child in root.children {
+        if child.tag == "Setting" && child.attr_or("id", "") == plex_axi.toolkit.search.ANALYSIS_SETTING {
+            let v = std.text.ascii_lower_str(axi_toolkit.pystr.strip(child.attr_or("value", "")))
+            return .Some(v == "true" || v == "1")
+        }
+    }
+    .None
+}
+
+// ------------------------------------------------------------------ search planning
+
+pub fn clean_text_flag(raw: str, flag: str) -> str fails { axi_toolkit.errors.AxiError } {
+    let value = plex_axi.toolkit.matching.clean_text(raw)
+    if value.is_empty() {
+        let rep = axi_toolkit.pystr.repr(raw)
+        fail plex_axi.errors.usage(
+            "$flag needs some text to search for, got $rep",
+            "EMPTY_VALUE",
+            [
+                "A comma separates alternatives on the server, so a value that is only commas and spaces would match every item in the library",
+                "Run the command again with `$flag '<text>'`",
+            ],
+        )
+    }
+    value
+}
+
+pub fn parse_year(raw: str) -> str fails { axi_toolkit.errors.AxiError } {
+    match plex_axi.toolkit.matching.year(raw) {
+        .Some(y) => move y,
+        .None => {
+            let rep = axi_toolkit.pystr.repr(raw)
+            fail plex_axi.errors.usage(
+                "--year needs one four-digit year, got $rep",
+                "BAD_YEAR",
+                [
+                    "Run the command again with `--year 1977`",
+                    "A range is not a filter this command builds; run one search per year",
+                ],
+            )
+        },
+    }
+}
+
+pub struct SearchPlan {
+    pub plain_preds: Vec<plex_axi.toolkit.search.Pred> = []
+    pub or_groups: Vec<Vec<plex_axi.toolkit.search.Pred>> = []
+    pub described: Vec<plex_axi.toolkit.search.DescribedFilter> = []
+    pub note: str = ""
+    pub matching: Vec<str> = []
+    pub texts: Vec<(str, str)> = []
+    pub title: Vec<str> = []
+    pub performer: bool = false
+}
+
+pub fn SearchPlan.has_filters(p: SearchPlan) -> bool {
+    !p.plain_preds.is_empty() || !p.or_groups.is_empty()
+}
+
+pub fn SearchPlan.text_for(p: SearchPlan, flag: str) -> Option<str> {
+    for pair in p.texts {
+        if pair.0 == flag {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn plan_search(
+    parsed: plex_axi.argspec.Parsed,
+    libtype: str,
+    performer: bool,
+) -> SearchPlan fails { axi_toolkit.errors.AxiError } {
+    let plan = SearchPlan {}
+    let cleaned_text: Map<str, str> = Map.new()
+
+    for flag in plex_axi.toolkit.search.text_flags() {
+        if parsed.get_str(flag) is .Some(raw) {
+            if !raw.is_empty() {
+                let c = clean_text_flag(raw, "--$flag")?
+                if c != raw {
+                    let rep = axi_toolkit.pystr.repr(c)
+                    plan.matching.push(
+                        "--$flag was searched as $rep: the server reads a comma as OR and a doubled space as an empty word, so both are taken out",
+                    )
+                }
+                plan.texts.push((flag.clone(), c.clone()))
+                cleaned_text.insert(flag.clone(), move c)
+            }
+        }
+    }
+
+    let cleaned_year: Option<str> = match parsed.get_str("year") {
+        .Some(raw) => if raw.is_empty() { .None } else { .Some(parse_year(raw)?) },
+        .None => .None,
+    }
+
+    if parsed.get_str("query") is .Some(raw) {
+        if !raw.is_empty() {
+            let c = clean_text_flag(raw, "--query")?
+            plan.texts.push(("query", move c))
+        }
+    }
+
+    let expanded = false
+
+    // Order matches `build_filters`: artist, album, track, genre, mood, style, year, rated_min
+    let all_flags: Vec<str> = ["artist", "album", "track", "genre", "mood", "style", "year"]
+    for flag in all_flags {
+        let val_opt: Option<str> = if flag == "artist" || flag == "album" || flag == "track" {
+            cleaned_text.lookup(flag)
+        } else if flag == "year" {
+            match cleaned_year {
+                .Some(y) => .Some(y.clone()),
+                .None => .None,
+            }
+        } else {
+            match parsed.get_str(flag) {
+                .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+                .None => .None,
+            }
+        }
+        let val = match val_opt {
+            .Some(v) => move v,
+            .None => continue,
+        }
+        let field = plex_axi.toolkit.search.field_for_flag(flag, libtype)
+        if flag == "artist" || flag == "album" || flag == "track" {
+            let variants = plex_axi.toolkit.matching.spellings(val)
+            if variants.len() > 1u64 {
+                expanded = true
+            }
+            if flag == "artist" && libtype == "track" && performer {
+                let v1: Vec<str> = []
+                let v2: Vec<str> = []
+                for v in variants {
+                    v1.push(v.clone())
+                    v2.push(v.clone())
+                }
+                plan.or_groups.push([
+                    plex_axi.toolkit.search.Pred { field: field.clone(), values: move v1 },
+                    plex_axi.toolkit.search.Pred {
+                        field: plex_axi.toolkit.search.PERFORMER_FIELD,
+                        values: move v2,
+                    },
+                ])
+                plan.described.push(plex_axi.toolkit.search.describe_filter(
+                    "$field or ${plex_axi.toolkit.search.PERFORMER_FIELD}",
+                    plex_axi.toolkit.matching.TEXT_OPERATOR,
+                    val,
+                ))
+                plan.performer = true
+            } else {
+                plan.plain_preds.push(plex_axi.toolkit.search.Pred {
+                    field: field.clone(),
+                    values: move variants,
+                })
+                plan.described.push(plex_axi.toolkit.search.describe_filter(
+                    field,
+                    plex_axi.toolkit.matching.TEXT_OPERATOR,
+                    val,
+                ))
+            }
+        } else {
+            plan.plain_preds.push(plex_axi.toolkit.search.Pred {
+                field: field.clone(),
+                values: [val.clone()],
+            })
+            plan.described.push(plex_axi.toolkit.search.describe_filter(
+                field,
+                plex_axi.toolkit.search.BARE_OPERATOR,
+                val,
+            ))
+        }
+    }
+
+    if parsed.get_str("rated_min") is .Some(raw_rating) {
+        if !raw_rating.is_empty() {
+            let stars_val = plex_axi.toolkit.search.parse_stars(raw_rating, "--rated-min")?
+            match plex_axi.toolkit.search.rating_predicate(libtype, stars_val) {
+                .None => plan.note = plex_axi.toolkit.search.RATED_MIN_ZERO_NOTE,
+                .Some(rp) => {
+                    let t_str = ""
+                    std.text.push_i64(mut t_str, rp.threshold)
+                    plan.plain_preds.push(plex_axi.toolkit.search.Pred {
+                        field: move rp.field,
+                        values: [move t_str],
+                    })
+                    plan.described.push(move rp.described)
+                },
+            }
+        }
+    }
+
+    if plan.text_for("query") is .Some(q) {
+        let variants = plex_axi.toolkit.matching.spellings(q)
+        if variants.len() > 1u64 {
+            expanded = true
+        }
+        plan.title = move variants
+    }
+
+    if expanded {
+        plan.matching.push(
+            "typographic spellings of the apostrophes, quotes, hyphens and ellipses typed were searched as well, because the server does not treat them as the same character",
+        )
+    }
+
+    // Key flags: artist_key -> artist.id, album_key -> album.id
+    let key_flags: Vec<(str, str)> = [("artist_key", "artist.id"), ("album_key", "album.id")]
+    for kf in key_flags {
+        if parsed.get_str(kf.0) is .Some(raw) {
+            if !raw.is_empty() {
+                let validated = plex_axi.toolkit.ids.validate_rating_key(raw, ["search"])?
+                plan.plain_preds.push(plex_axi.toolkit.search.Pred {
+                    field: kf.1.clone(),
+                    values: [validated.clone()],
+                })
+                plan.described.push(plex_axi.toolkit.search.describe_filter(
+                    kf.1,
+                    plex_axi.toolkit.search.BARE_OPERATOR,
+                    validated,
+                ))
+            }
+        }
+    }
+
+    plan
+}
+
+// ------------------------------------------------------------------ search execution
+
+pub struct SearchResult {
+    pub items: Vec<plex_axi.plex.Element>
+    pub total: i64
+    pub grouped: str
+}
+
+priv fn split_pred_op(raw_field: str) -> (str, str) {
+    let end = raw_field.len()
+    while end > 0u64 {
+        let b = raw_field.byte(end - 1u64)
+        if b == '!' || b == '<' || b == '>' || b == '=' || b == '&' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    (raw_field[0..end].clone(), raw_field[end..raw_field.len()].clone())
+}
+
+priv fn compile_pred(
+    server: plex_axi.plex.Server,
+    mut section: Section,
+    libtype: str,
+    pred: plex_axi.toolkit.search.Pred,
+) -> (str, str) needs { http.Client } fails { plex_axi.plex.PlexError } {
+    let sp = split_pred_op(pred.field)
+    let field = sp.0
+    let op = sp.1
+    let ftype = field_type_for(section, field, libtype) ?? ""
+    let wire_key = if op.is_empty() || op == "=" {
+        field.clone()
+    } else if op == "!=" || op == "!" {
+        "$field!"
+    } else if op == ">>=" || op == ">>" {
+        "$field>>"
+    } else if op == "<<=" || op == "<<" {
+        "$field<<"
+    } else {
+        "$field$op"
+    }
+
+    let resolved: Vec<str> = []
+    if ftype == "tag" {
+        let scope_name = split_scope(field, libtype)
+        let choices = list_filter_choices(server, mut section, scope_name.1, scope_name.0)?
+        for v in pred.values {
+            let v_low = std.text.ascii_lower_str(v)
+            let matched = for c in choices {
+                if std.text.ascii_lower_str(c.title) == v_low || c.key == v {
+                    break c.key.clone()
+                }
+            } else {
+                v.clone()
+            }
+            resolved.push(move matched)
+        }
+    } else if ftype == "date" {
+        for v in pred.values {
+            if plex_axi.toolkit.search.is_relative_date(v) && !v.starts_with("-") {
+                resolved.push("-$v")
+            } else {
+                resolved.push(v.clone())
+            }
+        }
+    } else {
+        for v in pred.values {
+            resolved.push(v.clone())
+        }
+    }
+    (move wire_key, std.text.join(resolved, ","))
+}
+
+priv fn validate_and_format_sort(
+    section: Section,
+    libtype: str,
+    sort: str,
+) -> str fails { axi_toolkit.errors.AxiError } {
+    let field_part = sort.clone()
+    let dir_part = ""
+    let i = sort.len()
+    while i > 0u64 {
+        i -= 1u64
+        if sort.byte(i) == ':' {
+            field_part = sort[0..i].clone()
+            dir_part = sort[i + 1u64..sort.len()].clone()
+            break
+        }
+    }
+    let bare = bare_name(field_part)
+    let valid = all_sort_keys(section, libtype)
+    if !valid.contains(bare) {
+        let listing = std.text.join(valid, ", ")
+        fail plex_axi.errors.usage(
+            "this server does not offer that sort for a $libtype",
+            "UNKNOWN_SORT_FIELD",
+            [
+                "sort fields for $libtype: $listing",
+                "Run the same search with `--sort addedAt:desc` for newest first",
+            ],
+        )
+    }
+    let scoped = if field_part.contains(".") {
+        field_part
+    } else {
+        "$libtype.$field_part"
+    }
+    if dir_part.is_empty() {
+        scoped
+    } else {
+        "$scoped:$dir_part"
+    }
+}
+
+priv fn verify_grouping(items: Vec<plex_axi.plex.Element>) -> str {
+    let seen: Vec<str> = []
+    for item in items {
+        let t = std.text.ascii_lower_str(item.attr_or("title", ""))
+        if seen.contains(t) {
+            return "$GROUP_BY_TITLE (asked for, but this server returned repeated titles)"
+        }
+        seen.push(move t)
+    }
+    GROUP_BY_TITLE
+}
+
+pub fn run_search(
+    server: plex_axi.plex.Server,
+    mut section: Section,
+    libtype: str,
+    plain_preds: Vec<plex_axi.toolkit.search.Pred>,
+    or_groups: Vec<Vec<plex_axi.toolkit.search.Pred>>,
+    title: Vec<str>,
+    sort: Option<str>,
+    limit: u64,
+    group: bool,
+) -> SearchResult needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    try {
+        ensure_meta(server, mut section)?
+    } catch {
+        err => fail plex_axi.plex.translate(err, "the search results", []),
+    }
+
+    let pairs: Vec<(str, str)> = [("includeGuids", "1")]
+    if !title.is_empty() {
+        pairs.push(("title", std.text.join(title, ",")))
+    }
+    if sort is .Some(s) {
+        if !s.is_empty() {
+            let wire_sort = validate_and_format_sort(section, libtype, s)?
+            pairs.push(("sort", move wire_sort))
+        }
+    }
+    pairs.push(("type", libtype_code(libtype)))
+    let grouped = if group { GROUP_BY_TITLE } else { "" }
+    if !grouped.is_empty() {
+        pairs.push(("group", grouped.clone()))
+    }
+
+    let compiled_plain: Vec<(str, str)> = []
+    for p in plain_preds {
+        let kv = try {
+            compile_pred(server, mut section, libtype, p)?
+        } catch {
+            err => fail plex_axi.plex.translate(err, "the search results", []),
+        }
+        compiled_plain.push(move kv)
+    }
+    let compiled_ors: Vec<Vec<(str, str)>> = []
+    for grp in or_groups {
+        let g_out: Vec<(str, str)> = []
+        for p in grp {
+            let kv = try {
+                compile_pred(server, mut section, libtype, p)?
+            } catch {
+                err => fail plex_axi.plex.translate(err, "the search results", []),
+            }
+            g_out.push(move kv)
+        }
+        compiled_ors.push(move g_out)
+    }
+
+    let need_outer_and = (!compiled_plain.is_empty() && !compiled_ors.is_empty()) || compiled_ors.len() > 1u64
+    if need_outer_and {
+        pairs.push(("push", "1"))
+        for kv in compiled_plain {
+            pairs.push((kv.0.clone(), kv.1.clone()))
+        }
+        for i in 0..compiled_ors.len() {
+            if !compiled_plain.is_empty() || i > 0u64 {
+                pairs.push(("and", "1"))
+            }
+            pairs.push(("push", "1"))
+            let g = compiled_ors[i]
+            for j in 0..g.len() {
+                if j > 0u64 {
+                    pairs.push(("or", "1"))
+                }
+                pairs.push((g[j].0.clone(), g[j].1.clone()))
+            }
+            pairs.push(("pop", "1"))
+        }
+        pairs.push(("pop", "1"))
+    } else if !compiled_ors.is_empty() {
+        let g = compiled_ors[0]
+        pairs.push(("push", "1"))
+        for j in 0..g.len() {
+            if j > 0u64 {
+                pairs.push(("or", "1"))
+            }
+            pairs.push((g[j].0.clone(), g[j].1.clone()))
+        }
+        pairs.push(("pop", "1"))
+    } else {
+        for kv in compiled_plain {
+            pairs.push((kv.0.clone(), kv.1.clone()))
+        }
+    }
+
+    let path = "/library/sections/${section.key}/all"
+    plex_axi.output.debug("search key: $path")
+
+    let count_el = try {
+        server.query_container(path, pairs, 0u64, 0u64)?
+    } catch {
+        err => fail plex_axi.plex.translate(err, "the search results", []),
+    }
+    let total = count_el.total_or_size() ?? -1i64
+    plex_axi.output.debug("exact total: $total")
+
+    let fetch_el = try {
+        server.query_container(path, pairs, 0u64, limit)?
+    } catch {
+        err => fail plex_axi.plex.translate(err, "the search results", []),
+    }
+
+    let items: Vec<plex_axi.plex.Element> = []
+    for child in move std.mem.take(mut fetch_el.children) {
+        if child.tag == "Track" || child.tag == "Directory" {
+            items.push(move child)
+        }
+    }
+    let final_grouped = if !grouped.is_empty() {
+        verify_grouping(items)
+    } else {
+        ""
+    }
+    SearchResult { items: move items, total, grouped: move final_grouped }
+}
+
+pub fn performer_honoured(items: Vec<plex_axi.plex.Element>, typed: str) -> bool {
+    let pairs: Vec<(str, str)> = []
+    for item in items {
+        pairs.push((item.attr_or("grandparentTitle", ""), item.attr_or("originalTitle", "")))
+    }
+    plex_axi.toolkit.search.performer_honoured(pairs, typed)
+}
+
+pub struct NearestRow {
+    pub flag: str
+    pub kind: str
+    pub key: axi_toolkit.toon.Value
+    pub title: str
+    pub artist: str
+}
+
+pub fn nearest_titles(
+    server: plex_axi.plex.Server,
+    section: Section,
+    texts: Vec<(str, str)>,
+) -> Vec<NearestRow> needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} {
+    let rows: Vec<NearestRow> = []
+    let shown_s = ""
+    std.text.push_u64(mut shown_s, plex_axi.toolkit.search.NEAREST_SHOWN)
+    for pair in texts {
+        let flag = pair.0
+        let typed = pair.1
+        let kind = plex_axi.toolkit.search.nearest_kind(flag)
+        let res = try server.query(
+            plex_axi.toolkit.search.NEAREST_PATH,
+            [("query", typed.clone()), ("sectionId", section.key.clone()), ("limit", shown_s.clone())],
+            [],
+        )
+        let answer = match res {
+            .Ok(el) => move el,
+            .Err(_) => {
+                plex_axi.output.debug("nearest-title lookup failed")
+                continue
+            },
+        }
+        for hub in answer.children {
+            if hub.tag != "Hub" || hub.attr_or("type", "") != kind {
+                continue
+            }
+            let taken: u64 = 0
+            for child in hub.children {
+                if taken >= plex_axi.toolkit.search.NEAREST_SHOWN {
+                    break
+                }
+                let rk_val: axi_toolkit.toon.Value = match child.attr_i64("ratingKey") {
+                    .Some(n) => .Int { value: n },
+                    .None => match child.attr("ratingKey") {
+                        .Some(s) => if s.is_empty() { .Null } else { .Str { value: move s } },
+                        .None => .Null,
+                    },
+                }
+                let artist = child.attr("grandparentTitle") ?? child.attr("parentTitle") ?? ""
+                rows.push(NearestRow {
+                    flag: flag.clone(),
+                    kind: kind.clone(),
+                    key: move rk_val,
+                    title: child.attr_or("title", ""),
+                    artist: move artist,
+                })
+                taken += 1u64
+            }
+        }
+    }
+    rows
+}
+
+// ------------------------------------------------------------------ row builders & dates
+
+pub fn date_only(epoch_opt: Option<str>) -> str needs { std.sys.Clock } {
+    let raw = match epoch_opt {
+        .Some(s) => s.clone(),
+        .None => return "",
+    }
+    if raw.is_empty() {
+        return ""
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(axi_toolkit.pystr.strip(raw))
+    let secs = match parsed {
+        .Some(n) => n,
+        .None => return raw,
+    }
+    if secs == 0i64 {
+        return ""
+    }
+    let ts = std.time.Timestamp { ns: secs * 1_000_000_000i64 }
+    let dt = (try std.time.local(ts)).ok() ?? std.time.utc(ts) // leakcheck: allow=lan-hostname
+    std.text.show(dt.date)
+}
+
+pub fn number_val(raw: Option<str>) -> axi_toolkit.toon.Value {
+    match raw {
+        .None => .Null,
+        .Some(s) => {
+            if s.is_empty() {
+                return .Null
+            }
+            let p: Option<i64> = try std.num.parse_i64(axi_toolkit.pystr.strip(s))
+            match p {
+                .Some(n) => .Int { value: n },
+                .None => .Str { value: s.clone() },
+            }
+        },
+    }
+}
+
+priv fn seconds_val(raw: Option<str>) -> axi_toolkit.toon.Value {
+    match raw {
+        .None => .Null,
+        .Some(s) => {
+            if s.is_empty() {
+                return .Null
+            }
+            let p: Option<i64> = try std.num.parse_i64(axi_toolkit.pystr.strip(s))
+            match p {
+                .Some(ms) => if ms == 0i64 { .Null } else { .Int { value: ms / 1000i64 } },
+                .None => .Null,
+            }
+        },
+    }
+}
+
+pub fn track_year_str(item: plex_axi.plex.Element) -> Option<str> {
+    if item.attr("parentYear") is .Some(py) {
+        if !py.is_empty() {
+            return .Some(move py)
+        }
+    }
+    if item.attr("year") is .Some(y) {
+        if !y.is_empty() {
+            return .Some(move y)
+        }
+    }
+    .None
+}
+
+pub fn media_id_val(machine_id: str, rating_key: str) -> axi_toolkit.toon.Value {
+    match plex_axi.toolkit.ids.media_id_for(machine_id, rating_key) {
+        .Some(s) => .Str { value: move s },
+        .None => .Null,
+    }
+}
+
+pub fn track_row(item: plex_axi.plex.Element, machine_id: str) -> axi_toolkit.toon.Value needs { std.sys.Clock } {
+    let album_artist = item.attr_or("grandparentTitle", "")
+    let performer = item.attr_or("originalTitle", "")
+    let ta = plex_axi.toolkit.search.track_artist(album_artist, performer)
+    let rk = item.attr_or("ratingKey", "")
+    let plays = item.attr_i64("viewCount") ?? 0i64
+    let skips = item.attr_i64("skipCount") ?? 0i64
+    .Object {
+        entries: [
+            axi_toolkit.toon.Entry { key: "key", value: number_val(item.attr("ratingKey")) },
+            axi_toolkit.toon.Entry { key: "media_id", value: media_id_val(machine_id, rk) },
+            axi_toolkit.toon.Entry { key: "title", value: .Str { value: item.attr_or("title", "") } },
+            axi_toolkit.toon.Entry { key: "artist", value: .Str { value: move album_artist } },
+            axi_toolkit.toon.Entry { key: "track_artist", value: .Str { value: move ta } },
+            axi_toolkit.toon.Entry { key: "album", value: .Str { value: item.attr_or("parentTitle", "") } },
+            axi_toolkit.toon.Entry { key: "year", value: number_val(track_year_str(item)) },
+            axi_toolkit.toon.Entry { key: "rating", value: plex_axi.toolkit.search.stars_value(item.attr("userRating")) },
+            axi_toolkit.toon.Entry { key: "duration", value: seconds_val(item.attr("duration")) },
+            axi_toolkit.toon.Entry { key: "plays", value: .Int { value: plays } },
+            axi_toolkit.toon.Entry { key: "skips", value: .Int { value: skips } },
+            axi_toolkit.toon.Entry { key: "index", value: number_val(item.attr("index")) },
+            axi_toolkit.toon.Entry { key: "added", value: .Str { value: date_only(item.attr("addedAt")) } },
+            axi_toolkit.toon.Entry { key: "guid", value: .Str { value: item.attr_or("guid", "") } },
+        ],
+    }
+}
+
+pub fn album_row(item: plex_axi.plex.Element, machine_id: str) -> axi_toolkit.toon.Value needs { std.sys.Clock } {
+    let rk = item.attr_or("ratingKey", "")
+    .Object {
+        entries: [
+            axi_toolkit.toon.Entry { key: "key", value: number_val(item.attr("ratingKey")) },
+            axi_toolkit.toon.Entry { key: "media_id", value: media_id_val(machine_id, rk) },
+            axi_toolkit.toon.Entry { key: "title", value: .Str { value: item.attr_or("title", "") } },
+            axi_toolkit.toon.Entry { key: "artist", value: .Str { value: item.attr_or("parentTitle", "") } },
+            axi_toolkit.toon.Entry { key: "year", value: number_val(item.attr("year")) },
+            axi_toolkit.toon.Entry { key: "rating", value: plex_axi.toolkit.search.stars_value(item.attr("userRating")) },
+            axi_toolkit.toon.Entry { key: "added", value: .Str { value: date_only(item.attr("addedAt")) } },
+            axi_toolkit.toon.Entry { key: "guid", value: .Str { value: item.attr_or("guid", "") } },
+        ],
+    }
+}
+
+pub fn artist_row(item: plex_axi.plex.Element, machine_id: str) -> axi_toolkit.toon.Value needs { std.sys.Clock } {
+    let rk = item.attr_or("ratingKey", "")
+    .Object {
+        entries: [
+            axi_toolkit.toon.Entry { key: "key", value: number_val(item.attr("ratingKey")) },
+            axi_toolkit.toon.Entry { key: "media_id", value: media_id_val(machine_id, rk) },
+            axi_toolkit.toon.Entry { key: "title", value: .Str { value: item.attr_or("title", "") } },
+            axi_toolkit.toon.Entry { key: "rating", value: plex_axi.toolkit.search.stars_value(item.attr("userRating")) },
+            axi_toolkit.toon.Entry { key: "added", value: .Str { value: date_only(item.attr("addedAt")) } },
+            axi_toolkit.toon.Entry { key: "guid", value: .Str { value: item.attr_or("guid", "") } },
+        ],
+    }
+}
+
+pub fn rows_for(
+    libtype: str,
+    items: Vec<plex_axi.plex.Element>,
+    machine_id: str,
+) -> Vec<axi_toolkit.toon.Value> needs { std.sys.Clock } {
+    let out: Vec<axi_toolkit.toon.Value> = []
+    for item in items {
+        let row = match libtype {
+            "album" => album_row(item, machine_id),
+            "artist" => artist_row(item, machine_id),
+            _ => track_row(item, machine_id),
+        }
+        out.push(move row)
+    }
+    out
+}
+
+pub fn with_track_artist(
+    move fields: Vec<str>,
+    rows: Vec<axi_toolkit.toon.Value>,
+) -> Vec<str> {
+    if fields.contains("track_artist") || !fields.contains("artist") {
+        return fields
+    }
+    let has_ta = false
+    for row in rows {
+        if row is .Object { entries } {
+            for e in entries {
+                if e.key == "track_artist" {
+                    if e.value is .Str { value } {
+                        if !value.is_empty() {
+                            has_ta = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if has_ta {
+            break
+        }
+    }
+    if !has_ta {
+        return fields
+    }
+    let out: Vec<str> = []
+    for f in fields {
+        out.push(f.clone())
+        if f == "artist" {
+            out.push("track_artist")
+        }
+    }
+    out
+}
+
+pub fn tag_titles(item: plex_axi.plex.Element, tag_name: str) -> str {
+    let names: Vec<str> = []
+    for child in item.children {
+        if child.tag == tag_name {
+            let t = child.attr_or("tag", "")
+            if !t.is_empty() && !names.contains(t) {
+                names.push(move t)
+            }
+        }
+    }
+    names.sort_by { a, b => cmp_str(a, b) }
+    std.text.join(names, ", ")
+}

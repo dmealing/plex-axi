@@ -1,0 +1,164 @@
+/// Name matching, punctuation expansion, and folding matching `src/plex_axi/toolkit/matching.py`.
+namespace plex_axi.toolkit.matching
+
+pub const TEXT_OPERATOR: str = "has words beginning"
+pub const MAX_SPELLINGS: u64 = 4
+
+/// Replace commas with spaces, collapse runs of whitespace, and strip.
+pub fn clean_text(raw: str) -> str {
+    let replaced = raw.replace(",", " ")
+    let parts = axi_toolkit.pystr.split(replaced)
+    std.text.join(parts, " ")
+}
+
+priv fn typographic(value: str, hyphen: str) -> str {
+    let step = value.replace("...", "\u{2026}").replace("'", "\u{2019}").replace("-", hyphen)
+    let out = ""
+    let opening = true
+    let i: u64 = 0
+    while i < step.len() {
+        let d = std.text.decode_char(step, i)
+        let u: u32 = d.c
+        if u == 0x22u32 {
+            out.push(if opening { "\u{201c}" } else { "\u{201d}" })
+            opening = !opening
+        } else {
+            std.text.push_char(mut out, d.c)
+        }
+        i += d.len
+    }
+    out
+}
+
+pub fn to_ascii(value: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let d = std.text.decode_char(value, i)
+        let u: u32 = d.c
+        if u == 0x2018u32 || u == 0x2019u32 {
+            out.push("'")
+        } else if u == 0x201cu32 || u == 0x201du32 {
+            out.push("\"")
+        } else if u == 0x2010u32 || u == 0x2011u32 || u == 0x2013u32 || u == 0x2014u32 {
+            out.push("-")
+        } else if u == 0x2026u32 {
+            out.push("...")
+        } else {
+            std.text.push_char(mut out, d.c)
+        }
+        i += d.len
+    }
+    out
+}
+
+/// The value as typed, then each punctuation spelling a title might hold (deduped, max 4).
+pub fn spellings(value: str) -> Vec<str> {
+    let raw: Vec<str> = [
+        value.clone(),
+        typographic(value, "\u{2010}"),
+        typographic(value, "\u{2013}"),
+        to_ascii(value),
+    ]
+    let out: Vec<str> = []
+    for c in raw {
+        if !out.contains(c) && out.len() < MAX_SPELLINGS {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+priv fn push_decomposed_base(mut out: str, c: std.text.Char) {
+    match std.text.decompose(c) {
+        .Some(.Single(a)) => push_decomposed_base(mut out, a),
+        .Some(.Pair(a, b)) => {
+            push_decomposed_base(mut out, a)
+            push_decomposed_base(mut out, b)
+        },
+        .None => {
+            if std.text.combining_class(c) == 0u8 && std.text.mark_kind(c).is_none() {
+                std.text.push_char(mut out, std.text.fold_char(c))
+            }
+        },
+    }
+}
+
+priv fn is_word_char(c: std.text.Char) -> bool {
+    let u: u32 = c
+    std.text.is_alphanumeric(c) || u == 0x5fu32
+}
+
+/// Fold accents, typographic punctuation, case, and non-word runs to single spaces.
+pub fn fold(value: str) -> str {
+    let ascii_punc = to_ascii(value)
+    let stripped = ""
+    let i: u64 = 0
+    while i < ascii_punc.len() {
+        let d = std.text.decode_char(ascii_punc, i)
+        push_decomposed_base(mut stripped, d.c)
+        i += d.len
+    }
+    let cleaned = ""
+    let in_sep = false
+    let j: u64 = 0
+    while j < stripped.len() {
+        let d = std.text.decode_char(stripped, j)
+        if is_word_char(d.c) {
+            in_sep = false
+            std.text.push_char(mut cleaned, d.c)
+        } else {
+            if !in_sep {
+                cleaned.push(" ")
+                in_sep = true
+            }
+        }
+        j += d.len
+    }
+    axi_toolkit.pystr.strip(cleaned)
+}
+
+/// Whether every word typed begins a word of `held`, after folding both.
+pub fn loosely_matches(typed: str, held: str) -> bool {
+    let words = axi_toolkit.pystr.split(fold(held))
+    let parts = axi_toolkit.pystr.split(fold(typed))
+    for part in parts {
+        let found = for word in words {
+            if word.starts_with(part) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Four ASCII digits, or `None`.
+pub fn year(raw: str) -> Option<str> {
+    let value = axi_toolkit.pystr.strip(raw)
+    if value.len() == 4u64 && plex_axi.toolkit.ids.is_ascii_digits(value) {
+        .Some(move value)
+    } else {
+        .None
+    }
+}
+
+pub fn same_name(typed: str, held: str) -> bool {
+    let f = fold(typed)
+    !f.is_empty() && f == fold(held)
+}
+
+test "matching clean_text spellings fold and year" {
+    assert clean_text(" Last,  First ") == "Last First"
+    assert clean_text(" , ") == ""
+    assert spellings("plain").len() == 1u64
+    assert spellings("don't").len() == 2u64
+    assert fold("Caf\u{00e9} Don\u{2019}t") == "cafe don t"
+    assert loosely_matches("exa tra", "Example Track")
+    assert year("1977") == .Some("1977")
+    assert year("abc").is_none()
+}

@@ -1,0 +1,448 @@
+/// `plex-axi playlist list|show` (edits refused) matching `src/plex_axi/commands/playlist.py`.
+namespace plex_axi.commands.playlist
+
+pub const AUDIO: str = "audio"
+pub const DEFAULT_LIMIT: u64 = 100
+pub const DEFAULT_ITEM_LIMIT: u64 = 50
+pub const MAX_LIMIT: u64 = 1000
+pub const MAX_ITEM_LIMIT: u64 = 500
+
+pub fn command_spec() -> plex_axi.argspec.Command {
+    let pf = std.text.join(plex_axi.model.rows.available_fields("playlist"), ", ")
+    let key_flag = plex_axi.argspec.Flag {
+        name: "--key",
+        metavar: "<rating_key>",
+        repeat: true,
+        note: "a track's rating key or media_id, from `search` or `pick`; repeat for several",
+    }
+    let write_flag = plex_axi.argspec.Flag {
+        name: "--write",
+        boolean: true,
+        note: "apply it; without this the command shows what would change and sends nothing",
+    }
+    plex_axi.argspec.Command {
+        name: "playlist",
+        summary: "List, inspect and edit the audio playlists on this server",
+        usage: "usage: plex-axi playlist <list|show|create|add|remove|delete> [<title>] [flags]",
+        default_sub: .Some("list"),
+        subs: [
+            plex_axi.argspec.Sub {
+                name: "list",
+                flags: [
+                    plex_axi.argspec.Flag { name: "--limit", metavar: "<n>", default_val: .Some("100") },
+                    plex_axi.argspec.Flag { name: "--fields", metavar: "<a,b,c>", note: "replaces the default columns" },
+                ],
+                summary: "List the audio playlists",
+            },
+            plex_axi.argspec.Sub {
+                name: "show",
+                args: ["<title-or-key>"],
+                flags: [
+                    plex_axi.argspec.Flag { name: "--limit", metavar: "<n>", default_val: .Some("50") },
+                    plex_axi.argspec.Flag { name: "--fields", metavar: "<a,b,c>", note: "replaces the default columns" },
+                ],
+                summary: "Show one playlist's tracks",
+            },
+            plex_axi.argspec.Sub {
+                name: "create",
+                args: ["<title>"],
+                flags: [
+                    plex_axi.argspec.Flag { name: key_flag.name.clone(), metavar: key_flag.metavar.clone(), repeat: true, note: key_flag.note.clone() },
+                    plex_axi.argspec.Flag { name: write_flag.name.clone(), boolean: true, note: write_flag.note.clone() },
+                ],
+                summary: "Create an audio playlist from rating keys",
+                access: plex_axi.writes.MUTATING,
+            },
+            plex_axi.argspec.Sub {
+                name: "add",
+                args: ["<title-or-key>"],
+                flags: [
+                    plex_axi.argspec.Flag { name: key_flag.name.clone(), metavar: key_flag.metavar.clone(), repeat: true, note: key_flag.note.clone() },
+                    plex_axi.argspec.Flag { name: write_flag.name.clone(), boolean: true, note: write_flag.note.clone() },
+                ],
+                summary: "Add tracks to an existing playlist",
+                access: plex_axi.writes.MUTATING,
+            },
+            plex_axi.argspec.Sub {
+                name: "remove",
+                args: ["<title-or-key>"],
+                flags: [
+                    plex_axi.argspec.Flag { name: key_flag.name.clone(), metavar: key_flag.metavar.clone(), repeat: true, note: key_flag.note.clone() },
+                    plex_axi.argspec.Flag { name: write_flag.name.clone(), boolean: true, note: write_flag.note.clone() },
+                ],
+                summary: "Remove tracks from a playlist",
+                access: plex_axi.writes.MUTATING,
+            },
+            plex_axi.argspec.Sub {
+                name: "delete",
+                args: ["<title-or-key>"],
+                flags: [
+                    plex_axi.argspec.Flag { name: write_flag.name.clone(), boolean: true, note: write_flag.note.clone() },
+                ],
+                summary: "Delete a whole playlist; its tracks stay in the library",
+                access: plex_axi.writes.MUTATING,
+            },
+        ],
+        notes: [
+            "only audio playlists are listed or edited; video and photo playlists on the same server are deliberately invisible here",
+            "a smart playlist's contents are a saved search and cannot be edited by adding items; the command says so rather than letting the server refuse",
+            "repeating one of these writes is safe: when the playlist already holds everything a `create` or `add` names, or none of what a `remove` names, the command answers `already: \u{2026} (no-op)` and exits 0 rather than failing; so does a `delete` naming a key or media_id no playlist holds any more, while a title that matches nothing is still refused",
+            "a playlist is named by its `key` or `media_id` from `playlist list`, or by its exact case-folded title; on a miss the real keys and titles are handed back",
+            "`delete` removes the playlist and none of its tracks; without `--write` it shows the playlist's title, item count and whether it is smart, and deletes nothing. A smart playlist is refused, because its saved search cannot be recreated here",
+            "`--key` takes tracks: an album's or an artist's key is refused with the search that lists its tracks, rather than added as one item that is not a song",
+            "`items` in a listing (`--fields key,title,items`) is the count the server declares, which for a smart playlist is cached; `playlist show` reports what it actually holds",
+            "listing columns: $pf",
+            "nothing here plays a playlist: both `list` and `show` print the playlist's own media_id, and `show` prints one per track as well",
+        ],
+        examples: [
+            "plex-axi playlist",
+            "plex-axi playlist show 'Example Playlist'",
+            "plex-axi playlist show 501",
+            "plex-axi playlist add 'Example Playlist' --key 12345 --key 12346",
+            "plex-axi playlist create 'Example Playlist' --key 12345 --write",
+            "plex-axi playlist delete 'Example Playlist'",
+        ],
+    }
+}
+
+priv fn audio_playlists(
+    server: plex_axi.plex.Server,
+) -> Vec<plex_axi.plex.Element> needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let container = try {
+        server.query_container("/playlists", [("playlistType", AUDIO)], 0u64, 100u64)?
+    } catch {
+        err => fail plex_axi.plex.translate(err, "the audio playlists", []),
+    }
+    let out: Vec<plex_axi.plex.Element> = []
+    for child in move std.mem.take(mut container.children) {
+        if child.tag == "Playlist" {
+            out.push(move child)
+        }
+    }
+    out
+}
+
+priv fn playlist_row(
+    pl: plex_axi.plex.Element,
+    machine_id: str,
+) -> axi_toolkit.toon.Value needs { std.sys.Clock } {
+    let rk = pl.attr_or("ratingKey", "")
+    let rk_int = pl.attr_i64("ratingKey") ?? 0i64
+    let smart = pl.attr_bool("smart") ?? false
+    let items_val: axi_toolkit.toon.Value = match pl.attr_i64("leafCount") {
+        .Some(n) => .Int { value: n },
+        .None => .Null,
+    }
+    .Object {
+        entries: [
+            axi_toolkit.toon.Entry { key: "key", value: .Int { value: rk_int } },
+            axi_toolkit.toon.Entry { key: "media_id", value: plex_axi.music.media_id_val(machine_id, rk) },
+            axi_toolkit.toon.Entry { key: "title", value: .Str { value: pl.attr_or("title", "") } },
+            axi_toolkit.toon.Entry { key: "items", value: move items_val },
+            axi_toolkit.toon.Entry { key: "smart", value: .Bool { value: smart } },
+            axi_toolkit.toon.Entry { key: "updated", value: .Str { value: plex_axi.music.date_only(pl.attr("updatedAt")) } },
+        ],
+    }
+}
+
+priv fn fold_case(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        std.text.push_char(mut out, std.text.fold_char(d.c))
+        i += d.len
+    }
+    out
+}
+
+priv fn named_key(title: str) -> Option<str> {
+    let wanted = axi_toolkit.pystr.strip(title)
+    let r = plex_axi.toolkit.ids.parse_reference(wanted)
+    let check = if r.kind == plex_axi.toolkit.ids.MEDIA_ID {
+        r.key ?? ""
+    } else {
+        wanted
+    }
+    if plex_axi.toolkit.ids.is_ascii_digits(check) {
+        .Some(move check)
+    } else {
+        .None
+    }
+}
+
+priv fn resolve_playlist(
+    server: plex_axi.plex.Server,
+    title: str,
+) -> plex_axi.plex.Element needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let playlists = audio_playlists(server)?
+    let wanted = axi_toolkit.pystr.strip(title)
+    let media = plex_axi.toolkit.ids.parse_reference(wanted)
+    if media.kind == plex_axi.toolkit.ids.MEDIA_ID {
+        let kr = plex_axi.commands.common.KeyRef {
+            key: media.key ?? "",
+            machine: media.machine,
+            raw: wanted.clone(),
+        }
+        let _ = kr.confirm(server.machine_identifier)?
+    }
+    if named_key(title) is .Some(k) {
+        for p in playlists {
+            if p.attr_or("ratingKey", "") == k {
+                return p.copy_el()
+            }
+        }
+    }
+    let w_fold = fold_case(wanted)
+    for p in playlists {
+        let t = fold_case(axi_toolkit.pystr.strip(p.attr_or("title", "")))
+        if t == w_fold {
+            return p.copy_el()
+        }
+    }
+    let parts: Vec<str> = []
+    for p in playlists {
+        let pk = p.attr_or("ratingKey", "")
+        let pt = axi_toolkit.pystr.repr(p.attr_or("title", ""))
+        parts.push("$pk $pt")
+    }
+    let listing = if parts.is_empty() { "none" } else { std.text.join(parts, ", ") }
+    let rep = axi_toolkit.pystr.repr(title)
+    let q = plex_axi.commands.common.quoted(title)
+    fail plex_axi.errors.general(
+        "no audio playlist called $rep on this server",
+        "NO_SUCH_PLAYLIST",
+        [
+            "audio playlists (key and title): $listing",
+            "Titles match exactly; pass one of those, or the key beside it, rather than a description of it",
+            "Run `plex-axi playlist create $q --key <rating_key> --write` to make it",
+        ],
+    )
+}
+
+priv fn row_key_str(row: axi_toolkit.toon.Value) -> str {
+    if row is .Object { entries } {
+        for e in entries {
+            if e.key == "key" {
+                if e.value is .Int { value } {
+                    let s = ""
+                    std.text.push_i64(mut s, value)
+                    return s
+                }
+            }
+        }
+    }
+    "<key>"
+}
+
+priv fn run_list(
+    mut ctx: plex_axi.cli.Context,
+    parsed: plex_axi.argspec.Parsed,
+) -> plex_axi.output.Document needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let limit = plex_axi.commands.common.parse_limit(parsed.get_str("limit"), DEFAULT_LIMIT, MAX_LIMIT)?
+    let chosen = parsed.get_str("fields")
+    let fields = plex_axi.commands.common.select_fields(
+        chosen,
+        plex_axi.model.rows.available_fields("playlist"),
+        move plex_axi.model.rows.default_fields("playlist"),
+    )?
+    let server = ctx.get_server()?
+    let playlists = audio_playlists(server)?
+    let shown_count = if playlists.len() < limit { playlists.len() } else { limit }
+
+    let doc = plex_axi.output.Document.new()
+    doc.push_str("count", "$shown_count of ${playlists.len()} audio playlists")
+
+    if playlists.is_empty() {
+        doc.push_str("playlists", "0 audio playlists on this server")
+        doc.push_help([
+            "Run `plex-axi playlist create '<title>' --key <rating_key> --write` to make one",
+            "Run `plex-axi search --artist '<name>'` to find rating keys",
+        ])
+        return doc
+    }
+
+    let rows: Vec<axi_toolkit.toon.Value> = []
+    for i in 0..shown_count {
+        rows.push(playlist_row(playlists[i], server.machine_identifier))
+    }
+    doc.push_val("playlists", plex_axi.commands.common.project(rows, fields))
+    if fields.contains("items") {
+        doc.push_str(
+            "note",
+            "items is the count this server declares; a smart playlist's is cached and `playlist show` may return a different number, which is the real one",
+        )
+    }
+    let first_key = playlists[0].attr_or("ratingKey", "")
+    let hlines: Vec<str> = [
+        "Run `plex-axi playlist show $first_key` for one playlist's tracks",
+        "Run `plex-axi playlist add '<title>' --key <rating_key>` to preview an addition",
+    ]
+    if shown_count < playlists.len() {
+        let ff = plex_axi.commands.common.fields_flag(chosen)
+        hlines.push(plex_axi.commands.common.more_hint("plex-axi playlist list$ff", playlists.len(), MAX_LIMIT, "playlists"))
+    }
+    doc.push_help(hlines)
+    doc
+}
+
+priv fn run_show(
+    mut ctx: plex_axi.cli.Context,
+    parsed: plex_axi.argspec.Parsed,
+) -> plex_axi.output.Document needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let title = parsed.positionals[0]
+    let limit = plex_axi.commands.common.parse_limit(parsed.get_str("limit"), DEFAULT_ITEM_LIMIT, MAX_ITEM_LIMIT)?
+    let server = ctx.get_server()?
+    let pl = resolve_playlist(server, title)?
+    let pl_key = pl.attr_i64("ratingKey") ?? 0i64
+    let pl_title = pl.attr_or("title", "")
+    let pl_smart = pl.attr_bool("smart") ?? false
+    let path = "/playlists/$pl_key/items"
+    let title_rep = axi_toolkit.pystr.repr(pl_title)
+
+    let count_el = try {
+        server.query_container(path, [], 0u64, 0u64)?
+    } catch {
+        err => fail plex_axi.plex.translate(err, "the contents of $title_rep", []),
+    }
+    let total_opt = count_el.total_or_size()
+
+    let page_el = try {
+        server.query_container(path, [], 0u64, limit)?
+    } catch {
+        err => fail plex_axi.plex.translate(err, "the contents of $title_rep", []),
+    }
+
+    let items: Vec<plex_axi.plex.Element> = []
+    let tracks: Vec<plex_axi.plex.Element> = []
+    for child in move std.mem.take(mut page_el.children) {
+        let is_track = child.attr_or("type", "") == "track"
+        if is_track {
+            // Copy element for tracks list? Wait: we only need track elements and len(items)!
+            tracks.push(move child)
+        } else {
+            items.push(move child)
+        }
+    }
+    let total_items_shown = tracks.len() + items.len()
+    let raw_total = match total_opt {
+        .Some(t) => t.to_u64(),
+        .None => total_items_shown,
+    }
+    let total = if raw_total > total_items_shown { raw_total } else { total_items_shown }
+
+    let rows = plex_axi.music.rows_for("track", tracks, server.machine_identifier)
+    let chosen = parsed.get_str("fields")
+    let fields = plex_axi.commands.common.select_fields(
+        chosen,
+        plex_axi.model.rows.available_fields("track"),
+        move plex_axi.model.rows.default_fields("track"),
+    )?
+    if chosen.is_none() {
+        fields = plex_axi.music.with_track_artist(move fields, rows)
+    }
+
+    let doc = plex_axi.output.Document.new()
+    doc.push_str("playlist", pl_title)
+    doc.push_int("key", pl_key)
+    doc.push_val("media_id", plex_axi.music.media_id_val(server.machine_identifier, pl.attr_or("ratingKey", "")))
+    doc.push_str("count", "${rows.len()} of $total items")
+    doc.push_bool("smart", pl_smart)
+
+    if pl.attr_i64("leafCount") is .Some(declared) {
+        if declared.to_u64() != total {
+            doc.push_str(
+                "declared",
+                "this server declares $declared items; the $total above are what it actually returned",
+            )
+        }
+    }
+
+    if total_items_shown == 0u64 {
+        doc.push_str("tracks", "0 items in this playlist")
+        return doc
+    }
+
+    if rows.is_empty() {
+        doc.push_str("tracks", "0 tracks in this playlist")
+        doc.push_str("other", "$total_items_shown item(s) that are not tracks")
+        let lines: Vec<str> = []
+        if !pl_smart {
+            lines.push("Run `plex-axi playlist add $pl_key --key <rating_key>` to preview adding a track")
+        }
+        lines.push("Run `plex-axi search --track '<title>'` to find rating keys")
+        doc.push_help(lines)
+        return doc
+    }
+
+    doc.push_val("tracks", plex_axi.commands.common.project(rows, fields))
+    if !items.is_empty() {
+        doc.push_str("other", "${items.len()} item(s) that are not tracks")
+    }
+    let first_key = row_key_str(rows[0])
+    let hlines: Vec<str> = [
+        "Run `plex-axi track $first_key` for one track's tags, analysis version and file details",
+    ]
+    if !pl_smart {
+        hlines.push("Run `plex-axi playlist remove $pl_key --key $first_key` to preview removing one")
+    }
+    if total_items_shown < total {
+        let ff = plex_axi.commands.common.fields_flag(chosen)
+        hlines.push(plex_axi.commands.common.more_hint("plex-axi playlist show $pl_key$ff", total, MAX_ITEM_LIMIT, "items"))
+    }
+    doc.push_help(hlines)
+    doc
+}
+
+pub fn run(
+    mut ctx: plex_axi.cli.Context,
+    sub: str,
+    parsed: plex_axi.argspec.Parsed,
+) -> plex_axi.output.Document needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    if sub == "create" || sub == "add" || sub == "remove" || sub == "delete" {
+        fail plex_axi.errors.unsupported(
+            "`playlist $sub` is not available in the Blood build: this build is read-only",
+            [
+                "Use the Python `plex-axi` tool for playlist edits and other writes",
+                "Run `plex-axi playlist list` or `plex-axi playlist show <title-or-key>` to read playlists here",
+            ],
+        )
+    }
+    if sub == "show" {
+        return run_show(mut ctx, parsed)?
+    }
+    run_list(mut ctx, parsed)?
+}

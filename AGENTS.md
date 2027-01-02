@@ -1354,8 +1354,8 @@ none of them; a drive-by GitHub reader wants exactly those three facts before sc
 Three workflows, all on GitHub-hosted `ubuntu-latest`:
 
 - **`.github/workflows/ci.yml`** — the matrix (leak scan, lint, `pytest` on 3.10 through 3.14,
-  the generated-skill and generated-model checks) on pull requests, pushes to `main`, a nightly
-  `schedule` and `workflow_dispatch`. Each check job runs one section of `scripts/ci-local.sh`,
+  the generated-skill, generated-model and Blood checks) on pull requests, pushes to `main`, a nightly
+  `schedule` and `workflow_dispatch`. Each check job runs one or more sections of `scripts/ci-local.sh`,
   which the no-mistakes gate also runs (`.no-mistakes.yaml`). The `ci` job aggregates them and is
   the one check to require on `main`. The `commits` job is skipped on pull requests, where
   `hygiene.yml` checks what a merge would hand release-please.

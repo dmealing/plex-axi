@@ -1,0 +1,136 @@
+/// Session-end capture state reader matching `src/plex_axi/sessionlog.py`.
+namespace plex_axi.sessionlog
+
+pub fn state_path() -> str needs { std.sys.Env } {
+    let root = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(v) => {
+            if !v.is_empty() {
+                v
+            } else {
+                let home = std.sys.Env.var("HOME") ?? ""
+                "$home/.local/state"
+            }
+        },
+        .None => {
+            let home = std.sys.Env.var("HOME") ?? ""
+            "$home/.local/state"
+        },
+    }
+    "$root/plex-axi/sessions.json"
+}
+
+priv fn cmp_ranked(a: (str, i64), b: (str, i64)) -> Ordering {
+    if b.1 > a.1 {
+        return .Greater
+    }
+    if b.1 < a.1 {
+        return .Less
+    }
+    let min_len = if a.0.len() < b.0.len() { a.0.len() } else { b.0.len() }
+    for i in 0..min_len {
+        let ba = a.0.byte(i)
+        let bb = b.0.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.0.len() < b.0.len() { .Less } else if a.0.len() > b.0.len() { .Greater } else { .Equal }
+}
+
+priv fn json_field_str(obj: std.json.Value, name: str) -> Option<str> {
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == name {
+                if values[i] is .Str { value } {
+                    return .Some(value.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn json_field_i64(obj: std.json.Value, name: str) -> i64 {
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == name {
+                if values[i] is .Number { value } {
+                    let p: Option<i64> = try std.num.parse_i64(value.text)
+                    return p ?? 0i64
+                }
+            }
+        }
+    }
+    0i64
+}
+
+priv fn json_field_commands(obj: std.json.Value) -> Option<Vec<(str, i64)>> {
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "commands" {
+                if values[i] is .Object { keys: ck, values: cv } {
+                    let ranked: Vec<(str, i64)> = []
+                    for j in 0..ck.len() {
+                        let cnt: i64 = if cv[j] is .Number { value } {
+                            let p: Option<i64> = try std.num.parse_i64(value.text)
+                            p ?? 0i64
+                        } else {
+                            0i64
+                        }
+                        ranked.push((ck[j].clone(), cnt))
+                    }
+                    return .Some(move ranked)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The most recent recorded session in `cwd`, as one line, or `""`.
+pub fn last_session(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = state_path()
+    let raw: Option<str> = try std.sys.Fs.read_text(path)
+    let text = match raw {
+        .Some(t) => t,
+        .None => return "",
+    }
+    let parsed: Option<std.json.Value> = try std.json.decode<std.json.Value>(text)
+    let root = match parsed {
+        .Some(v) => v,
+        .None => return "",
+    }
+    let items = match root {
+        .List { items } => items,
+        _ => return "",
+    }
+    let i = items.len()
+    while i > 0u64 {
+        i -= 1u64
+        let entry = items[i]
+        let entry_cwd = json_field_str(entry, "cwd") ?? ""
+        if entry_cwd != cwd {
+            continue
+        }
+        if json_field_commands(entry) is .Some(ranked) {
+            ranked.sort_by { a, b => cmp_ranked(a, b) }
+            let parts: Vec<str> = []
+            for pair in ranked {
+                let c_str = ""
+                std.text.push_i64(mut c_str, pair.1)
+                parts.push("${pair.0} x$c_str")
+            }
+            let used = std.text.join(parts, ", ")
+            let applied = json_field_i64(entry, "applied")
+            let tail = if applied > 0i64 {
+                let a_str = ""
+                std.text.push_i64(mut a_str, applied)
+                "; $a_str applied with --write or --now"
+            } else {
+                "; nothing applied"
+            }
+            let ended = json_field_str(entry, "ended") ?? "?"
+            return "$ended: $used$tail"
+        }
+    }
+    ""
+}

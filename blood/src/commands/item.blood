@@ -1,0 +1,462 @@
+/// `plex-axi track|album|artist <key>` matching `src/plex_axi/commands/item.py`.
+namespace plex_axi.commands.item
+
+priv fn find_cmd(name: str) -> str {
+    match name {
+        "album" => "plex-axi search --album '<title>' --type album",
+        "artist" => "plex-axi search --artist '<name>' --type artist",
+        _ => "plex-axi search --track '<title>'",
+    }
+}
+
+pub fn command_for(name: str) -> plex_axi.argspec.Command {
+    let flags: Vec<plex_axi.argspec.Flag> = []
+    let notes: Vec<str> = [
+        "rating is in stars (0-5), the same scale as `search --rated-min`",
+        "takes the `key` or the `media_id` a row prints; dates are in this machine's local time zone",
+        "rating_key is local to this server; guid is the identifier that survives a re-match",
+        "run `plex-axi rate <rating_key> --stars <0.5-5>` to change the rating this reports",
+    ]
+    if name == "track" {
+        flags.push(plex_axi.argspec.Flag {
+            name: "--check-files",
+            boolean: true,
+            note: "ask the server to stat the file; costs a second request, so without it availability reads 'not checked', never 'missing'",
+        })
+        let new_notes: Vec<str> = ["analysis is Plex's musicAnalysisVersion; 0 means `similar` has no seed"]
+        for n in notes {
+            new_notes.push(n.clone())
+        }
+        notes = move new_notes
+    }
+    flags.push(plex_axi.argspec.Flag {
+        name: "--full",
+        boolean: true,
+        note: "print the whole summary instead of a preview",
+    })
+    plex_axi.argspec.Command {
+        name: name.clone(),
+        summary: "Show one $name in full: the fields a list row leaves out",
+        usage: "usage: plex-axi $name <rating_key|media_id> [flags]",
+        default_sub: .Some(name.clone()),
+        subs: [
+            plex_axi.argspec.Sub {
+                name: name.clone(),
+                args: ["<rating_key>"],
+                flags: move flags,
+                summary: "Show one $name",
+            },
+        ],
+        notes: move notes,
+        examples: [
+            "plex-axi $name 12345",
+            "plex-axi search --artist 'Example Artist' --type $name",
+        ],
+    }
+}
+
+priv fn push_tags(mut doc: plex_axi.output.Document, item: plex_axi.plex.Element) {
+    let g = plex_axi.music.tag_titles(item, "Genre")
+    if !g.is_empty() { doc.push_str("genres", g) }
+    let m = plex_axi.music.tag_titles(item, "Mood")
+    if !m.is_empty() { doc.push_str("moods", m) }
+    let s = plex_axi.music.tag_titles(item, "Style")
+    if !s.is_empty() { doc.push_str("styles", s) }
+}
+
+priv fn push_summary(
+    mut doc: plex_axi.output.Document,
+    item: plex_axi.plex.Element,
+    full: bool,
+) {
+    let text = axi_toolkit.pystr.strip(item.attr_or("summary", ""))
+    if text.is_empty() {
+        return
+    }
+    if full {
+        doc.push_str("summary", text)
+        return
+    }
+    let tr = plex_axi.output.truncate(
+        text,
+        plex_axi.commands.common.PREVIEW_CHARS,
+        "Run the same command with `--full` for the whole summary",
+    )
+    doc.push_str("summary", tr.0)
+    if !tr.1.is_empty() {
+        doc.push_str("truncated", tr.1)
+    }
+}
+
+priv fn duration_str(raw: Option<str>) -> str {
+    let s = match raw {
+        .Some(v) => v,
+        .None => return "",
+    }
+    let ms: i64 = (try std.num.parse_i64(s)).ok() ?? 0i64
+    if ms <= 0i64 {
+        return ""
+    }
+    let total = ms / 1000i64
+    let mins = total / 60i64
+    let secs = total % 60i64
+    let pad = if secs < 10i64 { "0" } else { "" }
+    "$mins:$pad$secs"
+}
+
+priv fn analysis_val(item: plex_axi.plex.Element) -> axi_toolkit.toon.Value {
+    match item.attr("musicAnalysisVersion") {
+        .None => .Str { value: "not reported by this server" },
+        .Some(v) => {
+            if v.is_empty() {
+                return .Str { value: "not reported by this server" }
+            }
+            let n: i64 = (try std.num.parse_i64(v)).ok() ?? 0i64
+            if n <= 0i64 {
+                .Str { value: "0 (not analysed: no moods, and `similar` has no seed)" }
+            } else {
+                .Int { value: n }
+            }
+        },
+    }
+}
+
+priv fn availability_str(accessible: Option<bool>, exists: Option<bool>) -> str {
+    if exists is .Some(false) {
+        return "missing: the server cannot find the file"
+    }
+    if accessible is .Some(false) {
+        return "present but not readable by the server (check permissions)"
+    }
+    if accessible is .Some(true) {
+        if exists is .Some(true) {
+            return "readable by the server"
+        }
+    }
+    "the server checked but reported neither accessible nor exists"
+}
+
+priv fn collect_parts(item: plex_axi.plex.Element) -> (u64, str, Option<plex_axi.plex.Element>) {
+    let count: u64 = 0
+    let bitrate = ""
+    let first: Option<plex_axi.plex.Element> = .None
+    for m in item.children {
+        if m.tag != "Media" {
+            continue
+        }
+        if bitrate.is_empty() {
+            if m.attr("bitrate") is .Some(br) {
+                if !br.is_empty() {
+                    bitrate = "$br kbps"
+                }
+            }
+        }
+        for p in m.children {
+            if p.tag == "Part" {
+                count += 1u64
+                if first.is_none() {
+                    first = .Some(p.copy_el())
+                }
+            }
+        }
+    }
+    (count, move bitrate, move first)
+}
+
+priv fn build_media(
+    server: plex_axi.plex.Server,
+    item: plex_axi.plex.Element,
+    key: str,
+    check_files: bool,
+) -> axi_toolkit.toon.Value needs { http.Client } {
+    let initial = collect_parts(item)
+    if initial.0 == 0u64 {
+        return .Object {
+            entries: [
+                axi_toolkit.toon.Entry { key: "files", value: .Int { value: 0i64 } },
+                axi_toolkit.toon.Entry { key: "availability", value: .Str { value: "no media part on this item" } },
+            ],
+        }
+    }
+
+    let count = initial.0
+    let bitrate = initial.1
+    let part = initial.2
+    let checked = check_files
+
+    if check_files {
+        let reload_res = try server.query(
+            "/library/metadata/$key",
+            [
+                ("checkFiles", "1"),
+                ("includeBandwidths", "1"),
+                ("includeChapters", "1"),
+                ("includeFields", "thumbBlurHash,artBlurHash"),
+                ("includeGeolocation", "1"),
+                ("includeLoudnessRamps", "1"),
+                ("includeMarkers", "1"),
+            ],
+            [],
+        )
+        match reload_res {
+            .Ok(container) => {
+                if !container.children.is_empty() {
+                    let reloaded = collect_parts(container.children[0])
+                    if reloaded.0 > 0u64 {
+                        count = reloaded.0
+                        bitrate = reloaded.1
+                        part = reloaded.2
+                    }
+                }
+            },
+            .Err(_) => checked = false,
+        }
+    }
+
+    let entries: Vec<axi_toolkit.toon.Entry> = [
+        axi_toolkit.toon.Entry { key: "files", value: .Int { value: count.to_i64() } },
+    ]
+    let p_el = match part {
+        .Some(p) => move p,
+        .None => return .Object { entries: move entries },
+    }
+    entries.push(axi_toolkit.toon.Entry { key: "container", value: .Str { value: p_el.attr_or("container", "") } })
+    entries.push(axi_toolkit.toon.Entry { key: "bitrate", value: .Str { value: move bitrate } })
+    let size_val: axi_toolkit.toon.Value = match p_el.attr_i64("size") {
+        .Some(n) => if n == 0i64 { .Str { value: "" } } else { .Int { value: n } },
+        .None => .Str { value: "" },
+    }
+    entries.push(axi_toolkit.toon.Entry { key: "size", value: move size_val })
+
+    if !check_files {
+        entries.push(axi_toolkit.toon.Entry {
+            key: "availability",
+            value: .Str { value: "not checked (run with --check-files)" },
+        })
+        return .Object { entries: move entries }
+    }
+    if !checked {
+        entries.push(axi_toolkit.toon.Entry {
+            key: "availability",
+            value: .Str { value: "the server did not answer the file check" },
+        })
+        return .Object { entries: move entries }
+    }
+
+    entries.push(axi_toolkit.toon.Entry {
+        key: "availability",
+        value: .Str { value: availability_str(p_el.attr_bool("accessible"), p_el.attr_bool("exists")) },
+    })
+    entries.push(axi_toolkit.toon.Entry {
+        key: "file",
+        value: .Str { value: p_el.attr_or("file", "") },
+    })
+    .Object { entries: move entries }
+}
+
+priv fn int_or_empty(raw: Option<str>) -> axi_toolkit.toon.Value {
+    match raw {
+        .None => .Str { value: "" },
+        .Some(s) => {
+            if s.is_empty() {
+                return .Str { value: "" }
+            }
+            let p: Option<i64> = try std.num.parse_i64(s)
+            match p {
+                .Some(n) => if n == 0i64 { .Str { value: "" } } else { .Int { value: n } },
+                .None => .Str { value: s.clone() },
+            }
+        },
+    }
+}
+
+priv fn held_count(
+    server: plex_axi.plex.Server,
+    item: plex_axi.plex.Element,
+    type_code: str,
+) -> axi_toolkit.toon.Value needs { http.Client } {
+    let sec_id = item.attr("librarySectionID") ?? ""
+    if sec_id.is_empty() {
+        return .Str { value: "not reported by this server" }
+    }
+    let rk = item.attr_or("ratingKey", "")
+    let res = try server.query_container(
+        "/library/sections/$sec_id/all",
+        [("type", type_code.clone()), ("artist.id", move rk)],
+        0u64,
+        0u64,
+    )
+    match res {
+        .Ok(el) => {
+            match el.total_or_size() {
+                .Some(n) => .Int { value: n },
+                .None => .Str { value: "not reported by this server" },
+            }
+        },
+        .Err(_) => .Str { value: "not reported by this server" },
+    }
+}
+
+priv fn next_steps(name: str, item: plex_axi.plex.Element) -> Vec<str> {
+    let key = item.attr_or("ratingKey", "")
+    let lines: Vec<str> = []
+    if name == "track" {
+        lines.push("Run `plex-axi similar $key` for sonically similar tracks")
+        if item.attr("parentRatingKey") is .Some(parent) {
+            if !parent.is_empty() {
+                lines.push("Run `plex-axi album $parent` for the album this is on")
+            }
+        }
+        if item.attr("grandparentRatingKey") is .Some(gp) {
+            if !gp.is_empty() {
+                lines.push("Run `plex-axi artist $gp` for the album artist")
+            }
+        }
+    } else if name == "album" {
+        if item.attr("parentRatingKey") is .Some(parent) {
+            if !parent.is_empty() {
+                lines.push("Run `plex-axi artist $parent` for the artist")
+            }
+        }
+        let title = item.attr_or("title", "")
+        if !title.is_empty() {
+            let q = plex_axi.commands.common.quoted(title)
+            lines.push("Run `plex-axi search --album $q` for its tracks")
+        }
+    } else {
+        let title = item.attr_or("title", "")
+        if !title.is_empty() {
+            let q = plex_axi.commands.common.quoted(title)
+            lines.push("Run `plex-axi search --artist $q --type album` for its albums")
+            lines.push("Run `plex-axi search --artist $q --rated-min 4` for the best")
+        }
+    }
+    lines
+}
+
+pub fn run(
+    mut ctx: plex_axi.cli.Context,
+    name: str,
+    parsed: plex_axi.argspec.Parsed,
+) -> plex_axi.output.Document needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let ref_key = plex_axi.commands.common.parse_key(parsed.positionals[0], [name.clone()])?
+    let server = ctx.get_server()?
+    let key = ref_key.confirm(server.machine_identifier)?
+
+    let container = try {
+        server.query_container("/library/metadata/$key", [], 0u64, 100u64)?
+    } catch {
+        err => fail plex_axi.plex.translate(
+            err,
+            "$name $key",
+            [
+                "Run `plex-axi search --$name '<title>'` to find this server's rating key",
+                "A rating key from another server, or from before a library rebuild, will not resolve here",
+            ],
+        ),
+    }
+
+    if container.children.is_empty() {
+        fail plex_axi.errors.not_found(
+            "$name $key was not found on this server",
+            "NOT_FOUND",
+            [
+                "Run `plex-axi search --$name '<title>'` to find this server's rating key",
+                "A rating key from another server, or from before a library rebuild, will not resolve here",
+            ],
+        )
+    }
+
+    let item = container.children[0]
+    let found = item.attr("type") ?? "item"
+    if found.is_empty() {
+        found = "item"
+    }
+    if found != name {
+        let fa = plex_axi.commands.common.article(found)
+        let na = plex_axi.commands.common.article(name)
+        let hint = if found == "track" || found == "album" || found == "artist" {
+            "Run `plex-axi $found $key` instead"
+        } else {
+            let fc = find_cmd(name)
+            "Run `$fc` to find $na $name"
+        }
+        fail plex_axi.errors.general(
+            "$key is $fa $found on this server, not $na $name",
+            "WRONG_ITEM_TYPE",
+            [move hint],
+        )
+    }
+
+    let full = parsed.get_bool("full")
+    let doc = plex_axi.output.Document.new()
+
+    if name == "track" {
+        let album_artist = item.attr_or("grandparentTitle", "")
+        let performer = item.attr_or("originalTitle", "")
+        doc.push_str("track", item.attr_or("title", ""))
+        doc.push_str("artist", album_artist)
+        if !plex_axi.toolkit.search.track_artist(album_artist, performer).is_empty() {
+            doc.push_str("track_artist", performer)
+        }
+        doc.push_str("album", item.attr_or("parentTitle", ""))
+        doc.push_val("year", int_or_empty(plex_axi.music.track_year_str(item)))
+        doc.push_val("index", int_or_empty(item.attr("index")))
+        doc.push_str("duration", duration_str(item.attr("duration")))
+        doc.push_val("rating", plex_axi.toolkit.search.stars_or_unrated(item.attr("userRating")))
+        doc.push_int("plays", item.attr_i64("viewCount") ?? 0i64)
+        doc.push_int("skips", item.attr_i64("skipCount") ?? 0i64)
+        let lp = plex_axi.music.date_only(item.attr("lastViewedAt"))
+        doc.push_str("last_played", if lp.is_empty() { "never" } else { move lp })
+        doc.push_str("added", plex_axi.music.date_only(item.attr("addedAt")))
+        doc.push_val("analysis", analysis_val(item))
+        push_tags(mut doc, item)
+        doc.push_val("media", build_media(server, item, key, parsed.get_bool("check_files")))
+        push_summary(mut doc, item, full)
+    } else if name == "album" {
+        doc.push_str("album", item.attr_or("title", ""))
+        doc.push_str("artist", item.attr_or("parentTitle", ""))
+        doc.push_val("year", int_or_empty(item.attr("year")))
+        doc.push_val("tracks", int_or_empty(item.attr("leafCount")))
+        doc.push_val("rating", plex_axi.toolkit.search.stars_or_unrated(item.attr("userRating")))
+        doc.push_int("plays", item.attr_i64("viewCount") ?? 0i64)
+        let lp = plex_axi.music.date_only(item.attr("lastViewedAt"))
+        doc.push_str("last_played", if lp.is_empty() { "never" } else { move lp })
+        doc.push_str("added", plex_axi.music.date_only(item.attr("addedAt")))
+        doc.push_str("studio", item.attr_or("studio", ""))
+        push_tags(mut doc, item)
+        push_summary(mut doc, item, full)
+    } else {
+        doc.push_str("artist", item.attr_or("title", ""))
+        doc.push_val("albums", held_count(server, item, "9"))
+        doc.push_val("tracks", held_count(server, item, "10"))
+        doc.push_val("rating", plex_axi.toolkit.search.stars_or_unrated(item.attr("userRating")))
+        doc.push_int("plays", item.attr_i64("viewCount") ?? 0i64)
+        let lp = plex_axi.music.date_only(item.attr("lastViewedAt"))
+        doc.push_str("last_played", if lp.is_empty() { "never" } else { move lp })
+        doc.push_str("added", plex_axi.music.date_only(item.attr("addedAt")))
+        push_tags(mut doc, item)
+        push_summary(mut doc, item, full)
+    }
+
+    doc.push_val(
+        "item",
+        plex_axi.toolkit.ids.handoff(
+            server.machine_identifier,
+            item.attr_or("ratingKey", ""),
+            item.attr_or("guid", ""),
+        ),
+    )
+    let hlines = next_steps(name, item)
+    if !hlines.is_empty() {
+        doc.push_help(hlines)
+    }
+    doc
+}

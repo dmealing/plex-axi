@@ -1,0 +1,395 @@
+/// `plex-axi search` matching `src/plex_axi/commands/search.py`.
+namespace plex_axi.commands.search
+
+pub const DEFAULT_LIMIT: u64 = 20
+
+pub fn command_spec() -> plex_axi.argspec.Command {
+    let tf = std.text.join(plex_axi.model.rows.available_fields("track"), ", ")
+    let af = std.text.join(plex_axi.model.rows.available_fields("album"), ", ")
+    let arf = std.text.join(plex_axi.model.rows.available_fields("artist"), ", ")
+    plex_axi.argspec.Command {
+        name: "search",
+        summary: "Search the music library field by field, server-side",
+        usage: "usage: plex-axi search [--artist <name>] [--track <title>] [flags]",
+        default_sub: .Some("search"),
+        subs: [
+            plex_axi.argspec.Sub {
+                name: "search",
+                summary: "Run one structured search",
+                needs_flags: true,
+                flags: [
+                    plex_axi.argspec.Flag {
+                        name: "--artist",
+                        metavar: "<name>",
+                        note: "album artist, searched on artist.title; on a track search the track's own performer matches as well, which is how a compilation track is found",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--album",
+                        metavar: "<title>",
+                        note: "searched on album.title",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--track",
+                        metavar: "<title>",
+                        note: "searched on track.title, which on this field also matches the performer",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--artist-key",
+                        metavar: "<key>",
+                        note: "every row under the artist with this rating key; unlike --artist it cannot match a namesake",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--album-key",
+                        metavar: "<key>",
+                        note: "every row under the album with this rating key, which is its track list with --type track",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--genre",
+                        metavar: "<name>",
+                        note: "searched on artist.genre; run `plex-axi genres` for the list",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--mood",
+                        metavar: "<name>",
+                        note: "run `plex-axi moods` for the list",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--style",
+                        metavar: "<name>",
+                        note: "run `plex-axi styles` for the list",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--year",
+                        metavar: "<year>",
+                        note: "the album's release year, four digits",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--rated-min",
+                        metavar: "<stars>",
+                        note: "0-5 stars, the scale ratings print in; 0 is the bottom of the scale and filters nothing, so `--rated-min 0.5` is what asks for the rated ones",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--query",
+                        metavar: "<text>",
+                        note: "THE WEAK PATH: one unstructured string matched against the title only. If you know the artist or the album, use --artist/--album instead -- a combined string is why every other Plex tool misses",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--type",
+                        metavar: "<track|album|artist>",
+                        default_val: .Some("track"),
+                        note: "what to return",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--limit",
+                        metavar: "<n>",
+                        default_val: .Some("20"),
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--fields",
+                        metavar: "<a,b,c>",
+                        note: "replaces the default columns; run --help for the list per type",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--sort",
+                        metavar: "<field:dir>",
+                        note: "e.g. addedAt:desc, titleSort, userRating:desc; the direction is asc or desc",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--no-group",
+                        boolean: true,
+                        note: "show every pressing; by default identical titles are collapsed server-side",
+                    },
+                ],
+            },
+        ],
+        notes: [
+            "each flag is searched on its own Plex field; that is the whole point of this tool",
+            "a name matches by word: each word typed must begin a word of the title, in the order typed, so `exa tra` finds `Example Track` and `xample` finds nothing",
+            "apostrophes, quotes, hyphens and ellipses are searched in their typographic spellings too; a comma in a value is dropped, because the server reads it as OR",
+            "accents are not folded by the server: when a name matches nothing, the nearest real titles are listed under `nearest` to search on exactly",
+            "ratings are stars (0-5) in and out, so a rating in a result can be passed to --rated-min",
+            "dates (`added`) are in this machine's local time zone, not the server's and not UTC",
+            "track fields: $tf",
+            "album fields: $af",
+            "artist fields: $arf",
+            "identical track titles are collapsed with Plex's own `group=title`; --no-group shows each",
+        ],
+        examples: [
+            "plex-axi search --artist 'Example Artist' --track 'Example Track'",
+            "plex-axi search --genre Jazz --rated-min 4 --limit 10",
+            "plex-axi search --artist 'Example Artist' --type album",
+            "plex-axi search --album-key 12345 --no-group",
+            "plex-axi search --mood mellow --sort userRating:desc --fields key,title,artist,rating",
+        ],
+    }
+}
+
+priv fn nothing_asked(libtype: str, note: str) -> plex_axi.output.Document {
+    let doc = plex_axi.output.Document.new()
+    doc.push_str("error", "search needs at least one field to search on")
+    doc.push_str("code", "NO_FILTERS")
+    doc.push_help([
+        note.clone(),
+        "Run `plex-axi search --artist '<name>'` to search by artist",
+        "Run `plex-axi search --artist '<name>' --track '<title>'` to combine fields",
+        "Run `plex-axi search --genre '<genre>' --type $libtype` after `plex-axi genres`",
+    ])
+    doc.exit_code = .Some(2)
+    doc
+}
+
+priv fn row_key_str(row: axi_toolkit.toon.Value) -> str {
+    if row is .Object { entries } {
+        for e in entries {
+            if e.key == "key" {
+                match e.value {
+                    .Int { value } => {
+                        let s = ""
+                        std.text.push_i64(mut s, value)
+                        return s
+                    },
+                    .Str { value } => return value.clone(),
+                    _ => return "<key>",
+                }
+            }
+        }
+    }
+    "<key>"
+}
+
+priv fn next_steps(
+    libtype: str,
+    rows: Vec<axi_toolkit.toon.Value>,
+    total: i64,
+    grouped: str,
+    limit: u64,
+) -> Vec<str> {
+    let lines: Vec<str> = []
+    let key = if rows.len() == 1u64 { row_key_str(rows[0]) } else { "<key>" }
+    if rows.len() == 1u64 {
+        lines.push("Run `plex-axi $libtype $key` for the full detail view")
+    } else {
+        lines.push(
+            "Run `plex-axi $libtype <key>` for what a row omits: when it was last played, its tags, and the durable guid",
+        )
+    }
+    if libtype == "track" {
+        lines.push("Run `plex-axi similar $key` for sonically similar tracks with distances")
+    }
+    if total > rows.len().to_i64() {
+        let cap = limit * 5u64
+        let next_lim = if total.to_u64() < cap { total.to_u64() } else { cap }
+        lines.push("Run the same search with `--limit $next_lim` for more")
+    }
+    if grouped == "title" {
+        lines.push("Run the same search with `--no-group` to see every pressing of each title")
+    }
+    lines
+}
+
+priv fn empty_doc(
+    move doc: plex_axi.output.Document,
+    server: plex_axi.plex.Server,
+    section: plex_axi.music.Section,
+    libtype: str,
+    described: Vec<plex_axi.toolkit.search.DescribedFilter>,
+    plan: plex_axi.music.SearchPlan,
+) -> plex_axi.output.Document needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} {
+    let applied = plex_axi.commands.common.describe_filters(described)
+    if plan.text_for("query") is .Some(q) {
+        applied = axi_toolkit.pystr.strip("$applied title ~ \"$q\"")
+    }
+    let zero_msg = if applied.is_empty() {
+        "0 ${libtype}s"
+    } else {
+        "0 ${libtype}s matched $applied"
+    }
+    doc.push_str("${libtype}s", zero_msg)
+
+    let nearest = if !plan.texts.is_empty() {
+        plex_axi.music.nearest_titles(server, section, plan.texts)
+    } else {
+        []
+    }
+
+    let lines: Vec<str> = []
+    if !nearest.is_empty() {
+        let nrows: Vec<axi_toolkit.toon.Value> = []
+        for r in nearest {
+            nrows.push(.Object {
+                entries: [
+                    axi_toolkit.toon.Entry { key: "type", value: .Str { value: r.kind.clone() } },
+                    axi_toolkit.toon.Entry { key: "key", value: axi_toolkit.toon.Value.copy_val(r.key) },
+                    axi_toolkit.toon.Entry { key: "title", value: .Str { value: r.title.clone() } },
+                    axi_toolkit.toon.Entry { key: "artist", value: .Str { value: r.artist.clone() } },
+                ],
+            })
+        }
+        doc.push_val("nearest", .Array { items: move nrows })
+
+        let seen: Vec<str> = []
+        for r in nearest {
+            if seen.contains(r.flag) {
+                continue
+            }
+            seen.push(r.flag.clone())
+            let option = if r.flag == "query" { "--track" } else { "--${r.flag}" }
+            let q = plex_axi.commands.common.quoted(r.title)
+            lines.push(
+                "Run `plex-axi search $option $q --type $libtype` to search on the nearest ${r.kind} title this library holds",
+            )
+        }
+    } else if !plan.texts.is_empty() {
+        lines.push(
+            "Nothing close to that text in this library's own free-text search either; check the spelling, or search on fewer words",
+        )
+    }
+
+    let has_genre = false
+    let has_mood = false
+    let has_style = false
+    for d in described {
+        if d.field.ends_with("genre") { has_genre = true }
+        if d.field.ends_with("mood") { has_mood = true }
+        if d.field.ends_with("style") { has_style = true }
+    }
+    if has_genre {
+        lines.push("Run `plex-axi genres` for the genres this library actually uses")
+    }
+    if has_mood {
+        lines.push("Run `plex-axi moods` for the moods this library actually uses")
+    }
+    if has_style {
+        lines.push("Run `plex-axi styles` for the styles this library actually uses")
+    }
+    if described.len() > 1u64 {
+        lines.push("Drop one flag at a time: every flag narrows the query independently")
+    }
+    if plan.text_for("artist").is_some() && libtype == "track" {
+        lines.push(
+            "--artist on a track search matches the album artist or the track's performer; a name that is neither is not in this library under that spelling",
+        )
+    }
+    if libtype != "track" {
+        lines.push("Run the same search with `--type track` instead of `--type $libtype`")
+    }
+    doc.push_help(lines)
+    doc
+}
+
+pub fn run(
+    mut ctx: plex_axi.cli.Context,
+    parsed: plex_axi.argspec.Parsed,
+) -> plex_axi.output.Document needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let libtype = plex_axi.commands.common.parse_libtype(parsed.get_str("type"), "track")?
+    let limit = plex_axi.commands.common.parse_limit(parsed.get_str("limit"), DEFAULT_LIMIT, 500u64)?
+    let plan = plex_axi.music.plan_search(parsed, libtype, true)?
+    let sort = plex_axi.toolkit.search.parse_sort(parsed.get_str("sort"), "--sort")?
+    let chosen = parsed.get_str("fields")
+    let fields = plex_axi.commands.common.select_fields(
+        chosen,
+        plex_axi.model.rows.available_fields(libtype),
+        move plex_axi.model.rows.default_fields(libtype),
+    )?
+
+    if !plan.has_filters() && plan.title.is_empty() {
+        return nothing_asked(libtype, plan.note)
+    }
+
+    let server = ctx.get_server()?
+    let section = ctx.get_section()?
+    let do_group = libtype == "track" && !parsed.get_bool("no_group")
+
+    let result = plex_axi.music.run_search(
+        server,
+        mut section,
+        libtype,
+        plan.plain_preds,
+        plan.or_groups,
+        plan.title,
+        sort,
+        limit,
+        do_group,
+    )?
+
+    if plan.performer {
+        let typed_artist = plan.text_for("artist") ?? ""
+        if !plex_axi.music.performer_honoured(result.items, typed_artist) {
+            plan = plex_axi.music.plan_search(parsed, libtype, false)?
+            result = plex_axi.music.run_search(
+                server,
+                mut section,
+                libtype,
+                plan.plain_preds,
+                plan.or_groups,
+                plan.title,
+                sort,
+                limit,
+                do_group,
+            )?
+            plan.matching.push(
+                "this server did not apply the track's performer, so --artist matched the album artist only",
+            )
+        }
+    }
+
+    let rows = plex_axi.music.rows_for(libtype, result.items, server.machine_identifier)
+    let described = plex_axi.music.label_filters(section, move std.mem.take(mut plan.described), libtype)
+    if libtype == "track" && chosen.is_none() {
+        fields = plex_axi.music.with_track_artist(move fields, rows)
+    }
+
+    let doc = plex_axi.output.Document.new()
+    doc.push_str("count", plex_axi.commands.common.count_line(rows.len(), result.total))
+    if !result.grouped.is_empty() {
+        doc.push_str("grouped", result.grouped)
+    }
+    if plan.text_for("query") is .Some(q) {
+        doc.push_str("query", q)
+    }
+    if !described.is_empty() {
+        let dvals: Vec<axi_toolkit.toon.Value> = []
+        for d in described {
+            dvals.push(d.to_value())
+        }
+        doc.push_val("filters", .Array { items: move dvals })
+    }
+    if !plan.matching.is_empty() {
+        doc.push_val("matching", axi_toolkit.toon.Value.str_array(plan.matching))
+    }
+    if !plan.note.is_empty() {
+        doc.push_str("note", plan.note)
+    }
+
+    if rows.is_empty() {
+        return empty_doc(move doc, server, section, libtype, described, plan)
+    }
+
+    doc.push_val("${libtype}s", plex_axi.commands.common.project(rows, fields))
+    if result.items.len() == 1u64 {
+        let item = result.items[0]
+        doc.push_val(
+            "item",
+            plex_axi.toolkit.ids.handoff(
+                server.machine_identifier,
+                item.attr_or("ratingKey", ""),
+                item.attr_or("guid", ""),
+            ),
+        )
+    }
+    doc.push_help(next_steps(libtype, rows, result.total, result.grouped, limit))
+    doc
+}

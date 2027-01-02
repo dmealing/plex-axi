@@ -1,0 +1,467 @@
+/// Command declarations, argument parsing, and `--help` rendering matching `src/plex_axi/argspec.py`.
+namespace plex_axi.argspec
+
+pub struct Flag {
+    pub name: str
+    pub metavar: str = ""
+    pub repeat: bool = false
+    pub default_val: Option<str> = .None
+    pub boolean: bool = false
+    pub note: str = ""
+}
+
+pub fn Flag.takes_value(f: Flag) -> bool {
+    !f.boolean
+}
+
+pub fn Flag.render(f: Flag) -> str {
+    let text = if f.metavar.is_empty() {
+        f.name.clone()
+    } else {
+        "${f.name} ${f.metavar}"
+    }
+    let extras: Vec<str> = []
+    if f.repeat {
+        extras.push("repeatable")
+    }
+    if f.default_val is .Some(dv) {
+        if !dv.is_empty() {
+            extras.push("default $dv")
+        }
+    }
+    if !f.note.is_empty() {
+        extras.push(f.note.clone())
+    }
+    if extras.is_empty() {
+        text
+    } else {
+        let joined = std.text.join(extras, ", ")
+        "$text ($joined)"
+    }
+}
+
+pub struct Sub {
+    pub name: str
+    pub args: Vec<str> = []
+    pub flags: Vec<Flag> = []
+    pub summary: str = ""
+    pub access: str = ""
+    pub needs_flags: bool = false
+}
+
+pub fn Sub.signature(s: Sub) -> str {
+    if s.args.is_empty() {
+        s.name.clone()
+    } else {
+        let joined = std.text.join(s.args, " ")
+        "${s.name} $joined"
+    }
+}
+
+pub struct Command {
+    pub name: str
+    pub summary: str
+    pub subs: Vec<Sub> = []
+    pub examples: Vec<str> = []
+    pub default_sub: Option<str> = .None
+    pub notes: Vec<str> = []
+    pub usage: str = ""
+    pub access: str = plex_axi.writes.READ_ONLY
+}
+
+pub fn Command.find(c: Command, name: str) -> Option<u64> {
+    for i in 0..c.subs.len() {
+        if c.subs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Command.access_for(c: Command, sub: Sub) -> str {
+    if sub.access.is_empty() {
+        c.access.clone()
+    } else {
+        sub.access.clone()
+    }
+}
+
+pub struct AccessGroup {
+    pub level: str
+    pub names: Vec<str>
+}
+
+pub fn Command.access_groups(c: Command) -> Vec<AccessGroup> {
+    let groups: Vec<AccessGroup> = []
+    for sub in c.subs {
+        let level = c.access_for(sub)
+        let n = groups.len()
+        if n > 0u64 && groups[n - 1u64].level == level {
+            groups[n - 1u64].names.push(sub.name.clone())
+        } else {
+            groups.push(AccessGroup { level: move level, names: [sub.name.clone()] })
+        }
+    }
+    groups
+}
+
+/// Global flags accepted on every command.
+pub fn is_global_flag(name: str) -> bool {
+    match name {
+        "--help" | "-h" | "--human" | "--json" | "--timeout" | "--section" | "--user"
+        | "--debug" | "--version" | "-v" | "-V" => true,
+        _ => false,
+    }
+}
+
+pub fn is_value_global(name: str) -> bool {
+    name == "--timeout" || name == "--section" || name == "--user"
+}
+
+priv fn global_example(name: str) -> str {
+    match name {
+        "--timeout" => "plex-axi --timeout 60 <command>",
+        "--section" => "plex-axi --section 'Example Music' <command>",
+        "--user" => "plex-axi --user '<plex-username>' <command>",
+        _ => "plex-axi --help",
+    }
+}
+
+priv fn renamed_flag(name: str) -> Option<str> {
+    match name {
+        "--title" | "--name" | "--song" => .Some("--track"),
+        "--band" | "--albumartist" | "--album-artist" => .Some("--artist"),
+        "--record" => .Some("--album"),
+        "--search" | "--text" => .Some("--query"),
+        "--rating" | "--min-rating" | "--stars" => .Some("--rated-min"),
+        "--count" | "--max" | "--top" => .Some("--limit"),
+        "--kind" | "--libtype" => .Some("--type"),
+        "--format" | "--output" => .Some("--fields"),
+        "--group" | "--dedupe" => .Some("--no-group"),
+        _ => .None,
+    }
+}
+
+pub fn flag_key(name: str) -> str {
+    let start: u64 = 0
+    while start < name.len() && name.byte(start) == '-' {
+        start += 1u64
+    }
+    name[start..name.len()].clone().replace("-", "_")
+}
+
+pub struct Parsed {
+    pub positionals: Vec<str> = []
+    pub str_flags: Map<str, str> = Map.new()
+    pub bool_flags: Map<str, bool> = Map.new()
+    pub list_flags: Map<str, Vec<str>> = Map.new()
+    pub globals_str: Map<str, str> = Map.new()
+    pub globals_bool: Map<str, bool> = Map.new()
+}
+
+pub fn Parsed.new() -> Parsed {
+    Parsed {}
+}
+
+pub fn Parsed.get_str(p: Parsed, name: str) -> Option<str> {
+    p.str_flags.lookup(flag_key(name))
+}
+
+pub fn Parsed.get_bool(p: Parsed, name: str) -> bool {
+    p.bool_flags.lookup(flag_key(name)) ?? false
+}
+
+pub fn Parsed.get_list(p: Parsed, name: str) -> Vec<str> {
+    match p.list_flags.lookup(flag_key(name)) {
+        .Some(v) => v,
+        .None => [],
+    }
+}
+
+priv fn split_eq(token: str) -> (str, bool, str) {
+    match (try token.find("=")).ok() {
+        .Some(idx) => (token[0..idx].clone(), true, token[idx + 1u64..token.len()].clone()),
+        .None => (token.clone(), false, ""),
+    }
+}
+
+priv fn find_flag(flags: Vec<Flag>, name: str) -> Option<u64> {
+    for i in 0..flags.len() {
+        if flags[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn label_for(command: Command, sub: Sub) -> str {
+    let is_default_only = match command.default_sub {
+        .Some(d) => sub.name == d && command.subs.len() == 1u64,
+        .None => false,
+    }
+    if sub.name == command.name || is_default_only {
+        command.name.clone()
+    } else {
+        "${command.name} ${sub.name}"
+    }
+}
+
+priv fn invocation_for(command: Command, sub: Sub) -> str {
+    let lbl = label_for(command, sub)
+    "plex-axi $lbl"
+}
+
+priv fn usage_for(command: Command, sub: Sub) -> str {
+    let inv = invocation_for(command, sub)
+    if sub.args.is_empty() {
+        inv
+    } else {
+        let joined = std.text.join(sub.args, " ")
+        "$inv $joined"
+    }
+}
+
+priv fn unknown_flag_error(name: str, sub: Sub, command: Command) -> axi_toolkit.errors.AxiError {
+    let lbl = label_for(command, sub)
+    let inv = invocation_for(command, sub)
+    let valid: Vec<str> = []
+    for f in sub.flags {
+        valid.push(f.name.clone())
+    }
+    if renamed_flag(name) is .Some(repl) {
+        if valid.contains(repl) {
+            return plex_axi.errors.usage(
+                "unknown flag $name for `$lbl`; use $repl instead",
+                "UNKNOWN_FLAG",
+                ["Run `$inv $repl <value>`"],
+            )
+        }
+    }
+    let listing = if valid.is_empty() { "(none)" } else { std.text.join(valid, ", ") }
+    plex_axi.errors.usage(
+        "unknown flag $name for `$lbl`",
+        "UNKNOWN_FLAG",
+        [
+            "valid flags for `$lbl`: $listing (--help always allowed)",
+            "Run `plex-axi ${command.name} --help` for the full reference",
+        ],
+    )
+}
+
+priv fn check_positionals(
+    sub: Sub,
+    command: Command,
+    values: Vec<str>,
+) fails { axi_toolkit.errors.AxiError } {
+    let required: Vec<str> = []
+    for a in sub.args {
+        if a.starts_with("<") {
+            required.push(a.clone())
+        }
+    }
+    if values.len() < required.len() {
+        let missing = required[values.len()]
+        let inv = invocation_for(command, sub)
+        let usg = usage_for(command, sub)
+        fail plex_axi.errors.usage(
+            "$inv needs $missing",
+            "MISSING_ARGUMENT",
+            ["Run `$usg`"],
+        )
+    }
+    if values.len() > sub.args.len() {
+        let extra = values[sub.args.len()]
+        let lbl = label_for(command, sub)
+        let rep = axi_toolkit.pystr.repr(extra)
+        let help_lines: Vec<str> = if sub.needs_flags {
+            [
+                "`$lbl` takes its values as flags, not as bare words; a value with a space in it needs quoting",
+                "Run `plex-axi ${command.name} --help` for the flags it takes",
+            ]
+        } else {
+            let usg = usage_for(command, sub)
+            ["Run `$usg`"]
+        }
+        fail plex_axi.errors.usage(
+            "unexpected argument $rep for `$lbl`",
+            "UNEXPECTED_ARGUMENT",
+            help_lines,
+        )
+    }
+}
+
+/// Parse `argv` against `sub`'s declaration, rejecting anything undeclared.
+pub fn parse(
+    sub: Sub,
+    argv: Vec<str>,
+    command: Command,
+) -> Parsed fails { axi_toolkit.errors.AxiError } {
+    let result = Parsed.new()
+    for flag in sub.flags {
+        let k = flag_key(flag.name)
+        if flag.repeat {
+            result.list_flags.insert(move k, [])
+        } else if flag.boolean {
+            result.bool_flags.insert(move k, false)
+        } else if flag.default_val is .Some(dv) {
+            result.str_flags.insert(move k, dv.clone())
+        }
+    }
+
+    let index: u64 = 0
+    while index < argv.len() {
+        let token = argv[index]
+        index += 1u64
+
+        if token == "--" {
+            while index < argv.len() {
+                result.positionals.push(argv[index].clone())
+                index += 1u64
+            }
+            break
+        }
+
+        if !token.starts_with("-") || token == "-" {
+            result.positionals.push(token.clone())
+            continue
+        }
+
+        let sp = split_eq(token)
+        let name = sp.0
+        let has_inline = sp.1
+        let inline = sp.2
+
+        if is_global_flag(name) {
+            let gkey = flag_key(name)
+            if is_value_global(name) {
+                if has_inline {
+                    result.globals_str.insert(move gkey, move inline)
+                } else if index < argv.len() {
+                    result.globals_str.insert(move gkey, argv[index].clone())
+                    index += 1u64
+                } else {
+                    let upper = std.text.ascii_upper_str(gkey)
+                    let ex = global_example(name)
+                    fail plex_axi.errors.usage(
+                        "$name needs a value",
+                        "BAD_$upper",
+                        ["Run `$ex`"],
+                    )
+                }
+            } else {
+                result.globals_bool.insert(move gkey, true)
+            }
+            continue
+        }
+
+        let flag_idx = match find_flag(sub.flags, name) {
+            .Some(i) => i,
+            .None => fail unknown_flag_error(name, sub, command),
+        }
+        let flag = sub.flags[flag_idx]
+        let k = flag_key(name)
+
+        if flag.boolean {
+            let bval = if has_inline {
+                let lo = std.text.ascii_lower_str(inline)
+                !(lo == "false" || lo == "0" || lo == "no")
+            } else {
+                true
+            }
+            result.bool_flags.insert(move k, bval)
+            continue
+        }
+
+        let value = if has_inline {
+            move inline
+        } else {
+            if index >= argv.len() {
+                let inv = invocation_for(command, sub)
+                let mv = if flag.metavar.is_empty() { "<value>" } else { flag.metavar.clone() }
+                fail plex_axi.errors.usage(
+                    "$name needs a value",
+                    "MISSING_VALUE",
+                    ["Run `$inv $name $mv`"],
+                )
+            }
+            let v = argv[index].clone()
+            index += 1u64
+            move v
+        }
+
+        if flag.repeat {
+            let cur = result.list_flags.lookup(k) ?? []
+            cur.push(move value)
+            result.list_flags.insert(move k, move cur)
+        } else {
+            result.str_flags.insert(move k, move value)
+        }
+    }
+
+    check_positionals(sub, command, result.positionals)?
+    result
+}
+
+// --------------------------------------------------------------------- help
+
+pub fn render_access(command: Command) -> Vec<str> {
+    let groups = command.access_groups()
+    if groups.len() < 2u64 {
+        let level = if !groups.is_empty() { groups[0].level.clone() } else { command.access.clone() }
+        let desc = plex_axi.writes.access_description(level)
+        return ["access:", "  $desc"]
+    }
+    let lines: Vec<str> = ["access[${groups.len()}]:"]
+    for g in groups {
+        let joined = std.text.join(g.names, ", ")
+        let desc = plex_axi.writes.access_description(g.level)
+        lines.push("  $joined: $desc")
+    }
+    lines
+}
+
+pub fn render_command_help(command: Command) -> str {
+    let usage = if command.usage.is_empty() {
+        "usage: plex-axi ${command.name} <subcommand> [flags]"
+    } else {
+        command.usage.clone()
+    }
+    let lines: Vec<str> = [move usage, "description: ${command.summary}"]
+    for ln in render_access(command) {
+        lines.push(ln.clone())
+    }
+
+    let single_same = command.subs.len() == 1u64 && command.subs[0].name == command.name
+    if !command.subs.is_empty() && !single_same {
+        let sigs: Vec<str> = []
+        for sub in command.subs {
+            sigs.push(sub.signature())
+        }
+        lines.push("subcommands[${sigs.len()}]:")
+        let joined_sigs = std.text.join(sigs, ", ")
+        lines.push("  $joined_sigs")
+    }
+
+    for sub in command.subs {
+        let rendered: Vec<str> = []
+        for f in sub.flags {
+            rendered.push(f.render())
+        }
+        lines.push("flags{${sub.name}}:")
+        let flag_line = if rendered.is_empty() { "(none)" } else { std.text.join(rendered, ", ") }
+        lines.push("  $flag_line")
+    }
+
+    for note in command.notes {
+        lines.push("note:")
+        lines.push("  $note")
+    }
+
+    if !command.examples.is_empty() {
+        lines.push("examples:")
+        for ex in command.examples {
+            lines.push("  $ex")
+        }
+    }
+    std.text.join(lines, "\n")
+}

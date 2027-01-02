@@ -1,0 +1,624 @@
+/// The output boundary: redaction, TOON/JSON/human renderers, HelpBlock, and debug stderr.
+namespace plex_axi.output
+
+pub const REDACTED: str = axi_toolkit.redact.REDACTED
+
+pub const MODE_TOON: str = "toon"
+pub const MODE_HUMAN: str = "human"
+pub const MODE_JSON: str = "json"
+
+/// One field of an output document: either a TOON value or a `help[N]:` block.
+pub enum DocField {
+    Val { value: axi_toolkit.toon.Value }
+    Help { lines: Vec<str> }
+}
+
+pub struct DocEntry {
+    pub key: str
+    pub field: DocField
+}
+
+/// Ordered top-level output document, with optional `__exit_code__` override.
+pub struct Document {
+    pub entries: Vec<DocEntry> = []
+    pub exit_code: Option<i32> = .None
+}
+
+pub fn Document.new() -> Document {
+    Document {}
+}
+
+pub fn Document.push_val(mut d: Document, key: str, move value: axi_toolkit.toon.Value) {
+    d.entries.push(DocEntry { key: key.clone(), field: .Val { value: move value } })
+}
+
+pub fn Document.push_str(mut d: Document, key: str, value: str) {
+    d.push_val(key, .Str { value: value.clone() })
+}
+
+pub fn Document.push_int(mut d: Document, key: str, value: i64) {
+    d.push_val(key, .Int { value })
+}
+
+pub fn Document.push_bool(mut d: Document, key: str, value: bool) {
+    d.push_val(key, .Bool { value })
+}
+
+pub fn Document.push_help(mut d: Document, lines: Vec<str>) {
+    let cleaned: Vec<str> = []
+    for line in lines {
+        if !line.is_empty() {
+            cleaned.push(single_line(line))
+        }
+    }
+    if !cleaned.is_empty() {
+        d.entries.push(DocEntry { key: "help", field: .Help { lines: move cleaned } })
+    }
+}
+
+/// Register Plex-specific credential patterns with the ambient redaction `Boundary`.
+pub fn register_plex_patterns() needs { axi_toolkit.redact.Boundary } {
+    axi_toolkit.redact.register_pattern(
+        axi_toolkit.redact.Pattern.keyed("plex-token-param", ["X-Plex-Token="], 4u64, .Token),
+    )
+    axi_toolkit.redact.register_pattern(
+        axi_toolkit.redact.Pattern.keyed("delegation-param", ["?token=", "&token="], 8u64, .Token),
+    )
+    axi_toolkit.redact.register_pattern(
+        axi_toolkit.redact.Pattern.header("plex-token-header", "X-Plex-Token", 8u64, .Token),
+    )
+}
+
+pub fn register_secret(value: str) needs { axi_toolkit.redact.Boundary } {
+    axi_toolkit.redact.register_secret(value)
+}
+
+pub fn register_secret_min(value: str, min_length: u64) needs { axi_toolkit.redact.Boundary } {
+    axi_toolkit.redact.register_secret_min(value, min_length)
+}
+
+pub fn redact(text: str) -> str needs { axi_toolkit.redact.Boundary } {
+    axi_toolkit.redact.redact(text)
+}
+
+priv fn is_control_char(c: std.text.Char) -> bool {
+    let u: u32 = c
+    u <= 0x1fu32 || u == 0x7fu32 || u == 0x85u32 || u == 0x2028u32 || u == 0x2029u32
+}
+
+/// Replace runs of control/line-breaking characters with one space.
+pub fn single_line(text: str) -> str {
+    let out = ""
+    let in_ctrl = false
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if is_control_char(d.c) {
+            if !in_ctrl {
+                out.push(" ")
+                in_ctrl = true
+            }
+        } else {
+            in_ctrl = false
+            std.text.push_char(mut out, d.c)
+        }
+        i += d.len
+    }
+    out
+}
+
+/// Shorten `text` to `limit` Unicode scalars, returning `(text, hint)`.
+pub fn truncate(text: str, limit: u64, hint: str) -> (str, str) {
+    let total = std.text.char_count(text)
+    if total <= limit {
+        return (text.clone(), "")
+    }
+    let count: u64 = 0
+    let byte_end: u64 = 0
+    while byte_end < text.len() && count < limit {
+        byte_end += std.text.decode_char(text, byte_end).len
+        count += 1
+    }
+    let head = text[0..byte_end]
+    ("$head... (truncated, $total chars total)", hint.clone())
+}
+
+// ------------------------------------------------------------------ renderers
+
+pub fn render(doc: Document, mode: str) -> str {
+    if mode == MODE_JSON {
+        return render_json(doc)
+    }
+    if mode == MODE_HUMAN {
+        return render_human(doc)
+    }
+    render_toon(doc)
+}
+
+priv fn render_toon(doc: Document) -> str {
+    let chunks: Vec<str> = []
+    let plain: Vec<axi_toolkit.toon.Entry> = []
+    for entry in doc.entries {
+        match entry.field {
+            .Help { lines } => {
+                if !plain.is_empty() {
+                    let flushed = std.mem.take(mut plain)
+                    let encoded = axi_toolkit.toon.encode(.Object { entries: move flushed })
+                    if !encoded.is_empty() {
+                        chunks.push(move encoded)
+                    }
+                }
+                if !lines.is_empty() {
+                    let block = "${entry.key}[${lines.len()}]:"
+                    for ln in lines {
+                        block.push("\n  ")
+                        block.push(ln)
+                    }
+                    chunks.push(move block)
+                }
+            },
+            .Val { value } => {
+                plain.push(axi_toolkit.toon.Entry {
+                    key: entry.key.clone(),
+                    value: axi_toolkit.toon.Value.copy_val(value),
+                })
+            },
+        }
+    }
+    if !plain.is_empty() {
+        let encoded = axi_toolkit.toon.encode(.Object { entries: move plain })
+        if !encoded.is_empty() {
+            chunks.push(move encoded)
+        }
+    }
+    std.text.join(chunks, "\n")
+}
+
+// ---- JSON renderer matching Python's `json.dumps(..., indent=2, ensure_ascii=False)` ----
+
+priv fn push_indent(mut out: str, spaces: u64) {
+    for _ in 0..spaces {
+        out.push(" ")
+    }
+}
+
+priv fn hex4(n: u32) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    let shift: u32 = 12
+    for _ in 0..4 {
+        let nib = ((n >> shift) & 0xfu32).to_u64()
+        out.push(hex[nib..nib + 1])
+        if shift >= 4 {
+            shift -= 4
+        }
+    }
+    out
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let u: u32 = d.c
+        if u == 0x22u32 {
+            out.push("\\\"")
+        } else if u == 0x5cu32 {
+            out.push("\\\\")
+        } else if u == 0x08u32 {
+            out.push("\\b")
+        } else if u == 0x0cu32 {
+            out.push("\\f")
+        } else if u == 0x0au32 {
+            out.push("\\n")
+        } else if u == 0x0du32 {
+            out.push("\\r")
+        } else if u == 0x09u32 {
+            out.push("\\t")
+        } else if u < 0x20u32 {
+            out.push("\\u")
+            out.push(hex4(u))
+        } else {
+            std.text.push_char(mut out, d.c)
+        }
+        i += d.len
+    }
+    out.push("\"")
+}
+
+priv fn format_json_float(value: f64) -> str {
+    let s = std.text.show(value)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+        return "$s.0"
+    }
+    s
+}
+
+priv fn push_json_val(mut out: str, v: axi_toolkit.toon.Value, depth: u64, compact: bool) {
+    match v {
+        .Null => out.push("null"),
+        .Bool { value } => out.push(if value { "true" } else { "false" }),
+        .Int { value } => std.text.push_i64(mut out, value),
+        .BigInt { digits } => out.push(digits),
+        .Num { value } => out.push(format_json_float(value)),
+        .Str { value } => push_json_str(mut out, value),
+        .Array { items } => {
+            if items.is_empty() {
+                out.push("[]")
+                return
+            }
+            if compact {
+                out.push("[")
+                for i in 0..items.len() {
+                    if i > 0u64 {
+                        out.push(", ")
+                    }
+                    push_json_val(mut out, items[i], 0u64, true)
+                }
+                out.push("]")
+                return
+            }
+            out.push("[\n")
+            for i in 0..items.len() {
+                push_indent(mut out, (depth + 1u64) * 2u64)
+                push_json_val(mut out, items[i], depth + 1u64, false)
+                if i + 1u64 < items.len() {
+                    out.push(",")
+                }
+                out.push("\n")
+            }
+            push_indent(mut out, depth * 2u64)
+            out.push("]")
+        },
+        .Object { entries } => {
+            if entries.is_empty() {
+                out.push("{}")
+                return
+            }
+            if compact {
+                out.push("{")
+                for i in 0..entries.len() {
+                    if i > 0u64 {
+                        out.push(", ")
+                    }
+                    push_json_str(mut out, entries[i].key)
+                    out.push(": ")
+                    push_json_val(mut out, entries[i].value, 0u64, true)
+                }
+                out.push("}")
+                return
+            }
+            out.push("{\n")
+            for i in 0..entries.len() {
+                push_indent(mut out, (depth + 1u64) * 2u64)
+                push_json_str(mut out, entries[i].key)
+                out.push(": ")
+                push_json_val(mut out, entries[i].value, depth + 1u64, false)
+                if i + 1u64 < entries.len() {
+                    out.push(",")
+                }
+                out.push("\n")
+            }
+            push_indent(mut out, depth * 2u64)
+            out.push("}")
+        },
+    }
+}
+
+priv fn render_json(doc: Document) -> str {
+    let entries: Vec<axi_toolkit.toon.Entry> = []
+    for e in doc.entries {
+        match e.field {
+            .Val { value } => entries.push(axi_toolkit.toon.Entry {
+                key: e.key.clone(),
+                value: axi_toolkit.toon.Value.copy_val(value),
+            }),
+            .Help { lines } => entries.push(axi_toolkit.toon.Entry {
+                key: e.key.clone(),
+                value: axi_toolkit.toon.Value.str_array(lines),
+            }),
+        }
+    }
+    let out = ""
+    push_json_val(mut out, .Object { entries: move entries }, 0u64, false)
+    out
+}
+
+// ---- Human renderer matching `output._render_human` ----
+
+priv fn pad_str(depth: u64) -> str {
+    let out = ""
+    for _ in 0..(depth * 2u64) {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn scalar_human(v: axi_toolkit.toon.Value) -> str {
+    match v {
+        .Null => "",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Int { value } => {
+            let s = ""
+            std.text.push_i64(mut s, value)
+            s
+        },
+        .BigInt { digits } => digits.clone(),
+        .Num { value } => format_json_float(value),
+        .Str { value } => value.clone(),
+        other => {
+            let s = ""
+            push_json_val(mut s, other, 0u64, true)
+            s
+        },
+    }
+}
+
+priv fn rstrip_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == ' ' {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+priv fn ljust_chars(s: str, width: u64) -> str {
+    let chars = std.text.char_count(s)
+    let out = s.clone()
+    if chars < width {
+        for _ in 0..(width - chars) {
+            out.push(" ")
+        }
+    }
+    out
+}
+
+priv fn all_objects(items: Vec<axi_toolkit.toon.Value>) -> bool {
+    if items.is_empty() {
+        return false
+    }
+    for item in items {
+        if !(item is .Object { .. }) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lookup_entry(entries: Vec<axi_toolkit.toon.Entry>, col: str) -> str {
+    for e in entries {
+        if e.key == col {
+            return scalar_human(e.value)
+        }
+    }
+    ""
+}
+
+priv fn render_human_table(items: Vec<axi_toolkit.toon.Value>, pad: str) -> str {
+    let columns: Vec<str> = []
+    for item in items {
+        if item is .Object { entries } {
+            for e in entries {
+                if !columns.contains(e.key) {
+                    columns.push(e.key.clone())
+                }
+            }
+        }
+    }
+    let cells: Vec<Vec<str>> = []
+    let widths: Vec<u64> = []
+    for col in columns {
+        widths.push(std.text.char_count(col))
+    }
+    for item in items {
+        let row_cells: Vec<str> = []
+        if item is .Object { entries } {
+            for i in 0..columns.len() {
+                let cell = lookup_entry(entries, columns[i])
+                let w = std.text.char_count(cell)
+                if w > widths[i] {
+                    widths[i] = w
+                }
+                row_cells.push(move cell)
+            }
+        }
+        cells.push(move row_cells)
+    }
+    let out: Vec<str> = []
+    let hdr_parts: Vec<str> = []
+    let sep_parts: Vec<str> = []
+    for i in 0..columns.len() {
+        hdr_parts.push(ljust_chars(columns[i], widths[i]))
+        let dashes = ""
+        for _ in 0..widths[i] {
+            dashes.push("-")
+        }
+        sep_parts.push(move dashes)
+    }
+    let hdr_row = rstrip_spaces(std.text.join(hdr_parts, "  "))
+    let sep_row = rstrip_spaces(std.text.join(sep_parts, "  "))
+    out.push("$pad$hdr_row")
+    out.push("$pad$sep_row")
+    for row in cells {
+        let parts: Vec<str> = []
+        for i in 0..columns.len() {
+            parts.push(ljust_chars(row[i], widths[i]))
+        }
+        let body_row = rstrip_spaces(std.text.join(parts, "  "))
+        out.push("$pad$body_row")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn render_human_val(v: axi_toolkit.toon.Value, depth: u64) -> str {
+    let pad = pad_str(depth)
+    match v {
+        .Object { entries } => {
+            let out: Vec<str> = []
+            for e in entries {
+                match e.value {
+                    .Object { entries: sub } => {
+                        if !sub.is_empty() {
+                            out.push("$pad${e.key}:")
+                            out.push(render_human_val(e.value, depth + 1u64))
+                        } else {
+                            out.push("$pad${e.key}: (none)")
+                        }
+                    },
+                    .Array { items } => {
+                        if !items.is_empty() {
+                            out.push("$pad${e.key}:")
+                            out.push(render_human_val(e.value, depth + 1u64))
+                        } else {
+                            out.push("$pad${e.key}: (none)")
+                        }
+                    },
+                    other => {
+                        let s = scalar_human(other)
+                        out.push("$pad${e.key}: $s")
+                    },
+                }
+            }
+            std.text.join(out, "\n")
+        },
+        .Array { items } => {
+            if all_objects(items) {
+                return render_human_table(items, pad)
+            }
+            let out: Vec<str> = []
+            for item in items {
+                let rendered = axi_toolkit.pystr.strip(render_human_val(item, 0u64))
+                out.push("$pad- $rendered")
+            }
+            std.text.join(out, "\n")
+        },
+        other => "$pad${scalar_human(other)}",
+    }
+}
+
+priv fn render_human(doc: Document) -> str {
+    let out: Vec<str> = []
+    for e in doc.entries {
+        match e.field {
+            .Help { lines } => {
+                if !lines.is_empty() {
+                    out.push("${e.key}:")
+                    let hlines: Vec<str> = []
+                    for ln in lines {
+                        hlines.push("  * $ln")
+                    }
+                    out.push(std.text.join(hlines, "\n"))
+                }
+            },
+            .Val { value } => {
+                match value {
+                    .Object { entries: sub } => {
+                        if !sub.is_empty() {
+                            out.push("${e.key}:")
+                            out.push(render_human_val(value, 1u64))
+                        } else {
+                            out.push("${e.key}: (none)")
+                        }
+                    },
+                    .Array { items } => {
+                        if !items.is_empty() {
+                            out.push("${e.key}:")
+                            out.push(render_human_val(value, 1u64))
+                        } else {
+                            out.push("${e.key}: (none)")
+                        }
+                    },
+                    other => {
+                        let s = scalar_human(other)
+                        out.push("${e.key}: $s")
+                    },
+                }
+            },
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+// ------------------------------------------------------------------ writing
+
+/// Write a rendered, redacted document to stdout.
+pub fn write(
+    doc: Document,
+    mode: str,
+) needs { std.sys.Stdio, axi_toolkit.redact.Boundary } {
+    let text = redact(render(doc, mode))
+    if !text.is_empty() {
+        let written = try std.sys.Stdio.write_out_or_broken_pipe("$text\n")
+        match written {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+/// Write pre-rendered text (help, version) through the same redactor.
+pub fn write_text(
+    text: str,
+) needs { std.sys.Stdio, axi_toolkit.redact.Boundary } {
+    let safe = redact(text)
+    let written = try std.sys.Stdio.write_out_or_broken_pipe("$safe\n")
+    match written {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Debug flag service so any module can emit redacted stderr diagnostics when `--debug` is on.
+pub shareable service DebugLog {
+    fn set_enabled(on: bool)
+    fn is_enabled() -> bool
+}
+
+pub layer DebugLog.Live: DebugLog {
+    let flag: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn set_enabled(on: bool) {
+        flag.with { mut v => v = on }
+    }
+
+    fn is_enabled() -> bool {
+        flag.with { mut v => v }
+    }
+}
+
+pub fn set_debug(enabled: bool) needs { DebugLog } {
+    DebugLog.set_enabled(enabled)
+}
+
+pub fn debug_enabled() -> bool needs { DebugLog, std.sys.Env } {
+    if DebugLog.is_enabled() {
+        return true
+    }
+    match std.sys.Env.var("PLEX_AXI_DEBUG") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+}
+
+pub fn debug(
+    message: str,
+) needs { DebugLog, std.sys.Env, std.sys.Stdio, axi_toolkit.redact.Boundary } {
+    if debug_enabled() {
+        std.sys.Stdio.eprintln(redact("plex-axi: $message"))
+    }
+}
+
+test "output redacts plex token shapes and formats help blocks" {
+    provide { axi_toolkit.redact.Boundary.Live } {
+        register_plex_patterns()
+        register_secret("example-token-0000000001")
+        assert redact("X-Plex-Token=abcd1234&x=1") == "X-Plex-Token=<redacted>&x=1"
+        assert redact("?token=delegation123456&y=2") == "?token=<redacted>&y=2"
+        assert redact("hdr example-token-0000000001") == "hdr <redacted>"
+        let doc = Document.new()
+        doc.push_str("count", "1 of 1 total")
+        doc.push_help(["Run `plex-axi doctor`"])
+        assert render(doc, MODE_TOON) == "count: 1 of 1 total\nhelp[1]:\n  Run `plex-axi doctor`"
+    }
+}

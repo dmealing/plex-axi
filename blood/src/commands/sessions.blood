@@ -1,0 +1,186 @@
+/// `plex-axi sessions` matching `src/plex_axi/commands/sessions.py`.
+namespace plex_axi.commands.sessions
+
+pub fn fields() -> Vec<str> {
+    ["key", "media_id", "title", "artist", "album", "device", "state", "rating"]
+}
+
+pub fn default_fields() -> Vec<str> {
+    ["key", "media_id", "title", "device"]
+}
+
+pub fn command_spec() -> plex_axi.argspec.Command {
+    let cols = std.text.join(fields(), ", ")
+    plex_axi.argspec.Command {
+        name: "sessions",
+        summary: "List the streams the server currently believes are playing",
+        usage: "usage: plex-axi sessions [--fields <a,b,c>]",
+        default_sub: .Some("sessions"),
+        subs: [
+            plex_axi.argspec.Sub {
+                name: "sessions",
+                flags: [
+                    plex_axi.argspec.Flag {
+                        name: "--fields",
+                        metavar: "<a,b,c>",
+                        note: "replaces the default columns",
+                    },
+                ],
+                summary: "List active sessions",
+            },
+        ],
+        notes: [
+            "music sessions are listed first; anything else is counted, not detailed",
+            "nothing here can start, stop or address a stream: listing one is a read",
+            "columns: $cols",
+        ],
+        examples: [
+            "plex-axi sessions",
+            "plex-axi sessions --fields key,title,artist,device,state",
+        ],
+    }
+}
+
+priv fn find_player(session: plex_axi.plex.Element) -> Option<plex_axi.plex.Element> {
+    for child in session.children {
+        if child.tag == "Player" {
+            return .Some(child.copy_el())
+        }
+    }
+    .None
+}
+
+priv fn device_name(player: Option<plex_axi.plex.Element>) -> str {
+    let p = match player {
+        .Some(el) => el,
+        .None => return "",
+    }
+    let attrs: Vec<str> = ["title", "device", "product", "platform"]
+    for name in attrs {
+        if p.attr(name) is .Some(v) {
+            if !v.is_empty() {
+                return v
+            }
+        }
+    }
+    ""
+}
+
+priv fn player_state(player: Option<plex_axi.plex.Element>) -> str {
+    match player {
+        .Some(el) => el.attr_or("state", ""),
+        .None => "",
+    }
+}
+
+priv fn session_row(session: plex_axi.plex.Element, machine_id: str) -> axi_toolkit.toon.Value {
+    let player = find_player(session)
+    let dev = device_name(player)
+    let st = player_state(player)
+    let album_artist = session.attr_or("grandparentTitle", "")
+    let performer = session.attr_or("originalTitle", "")
+    let rk = session.attr_or("ratingKey", "")
+    .Object {
+        entries: [
+            axi_toolkit.toon.Entry { key: "key", value: plex_axi.music.number_val(session.attr("ratingKey")) },
+            axi_toolkit.toon.Entry { key: "media_id", value: plex_axi.music.media_id_val(machine_id, rk) },
+            axi_toolkit.toon.Entry { key: "title", value: .Str { value: session.attr_or("title", "") } },
+            axi_toolkit.toon.Entry { key: "artist", value: .Str { value: plex_axi.toolkit.search.playing_artist(album_artist, performer) } },
+            axi_toolkit.toon.Entry { key: "album", value: .Str { value: session.attr_or("parentTitle", "") } },
+            axi_toolkit.toon.Entry { key: "device", value: .Str { value: move dev } },
+            axi_toolkit.toon.Entry { key: "state", value: .Str { value: move st } },
+            axi_toolkit.toon.Entry { key: "rating", value: plex_axi.toolkit.search.stars_value(session.attr("userRating")) },
+        ],
+    }
+}
+
+priv fn states_line(rows: Vec<axi_toolkit.toon.Value>) -> str {
+    let order: Vec<str> = []
+    let counts: Map<str, u64> = Map.new()
+    for row in rows {
+        let st = "unknown"
+        if row is .Object { entries } {
+            for e in entries {
+                if e.key == "state" {
+                    if e.value is .Str { value } {
+                        if !value.is_empty() {
+                            st = value.clone()
+                        }
+                    }
+                }
+            }
+        }
+        if !order.contains(st) {
+            order.push(st.clone())
+        }
+        let cur = counts.lookup(st) ?? 0u64
+        counts.insert(move st, cur + 1u64)
+    }
+    let parts: Vec<str> = []
+    for st in order {
+        let n = counts.lookup(st) ?? 0u64
+        parts.push("$n $st")
+    }
+    std.text.join(parts, ", ")
+}
+
+pub fn run(
+    mut ctx: plex_axi.cli.Context,
+    parsed: plex_axi.argspec.Parsed,
+) -> plex_axi.output.Document needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let selected = plex_axi.commands.common.select_fields(
+        parsed.get_str("fields"),
+        fields(),
+        move default_fields(),
+    )?
+    let server = ctx.get_server()?
+    let container = try {
+        server.query_container("/status/sessions", [], 0u64, 100u64)?
+    } catch {
+        err => fail plex_axi.plex.translate(err, "the active sessions", []),
+    }
+
+    let total = container.children.len()
+    let music: Vec<plex_axi.plex.Element> = []
+    for child in move std.mem.take(mut container.children) {
+        if child.attr_or("type", "") == "track" {
+            music.push(move child)
+        }
+    }
+    let other = total - music.len()
+
+    let doc = plex_axi.output.Document.new()
+    doc.push_str("count", "$total active")
+
+    if total == 0u64 {
+        doc.push_str("sessions", "0 streams are playing right now")
+        return doc
+    }
+
+    if !music.is_empty() {
+        let rows: Vec<axi_toolkit.toon.Value> = []
+        for s in music {
+            rows.push(session_row(s, server.machine_identifier))
+        }
+        doc.push_str("states", states_line(rows))
+        doc.push_val("music", plex_axi.commands.common.project(rows, selected))
+    } else {
+        doc.push_str("music", "0 of the active streams is music")
+    }
+
+    if other > 0u64 {
+        doc.push_str("other", "$other non-music stream(s), not detailed here")
+    }
+    if !music.is_empty() {
+        doc.push_help([
+            "Run `plex-axi track <key>` for one of these in full: tags, analysis version and file details",
+        ])
+    }
+    doc
+}

@@ -1,0 +1,42 @@
+/// Access vocabulary and write-gate status strings matching `src/plex_axi/writes.py`.
+namespace plex_axi.writes
+
+pub const ALLOW_VAR: str = "PLEX_AXI_ALLOW_WRITES"
+pub const ALLOW_VALUE: str = "true"
+pub const WRITE_FLAG: str = "--write"
+
+pub const READ_ONLY: str = "read-only"
+pub const MUTATING: str = "mutating"
+
+pub fn access_description(level: str) -> str {
+    if level == MUTATING {
+        "mutating - needs PLEX_AXI_ALLOW_WRITES=true in the environment; without --write it previews the change and sends nothing"
+    } else {
+        "read-only - this command cannot change anything on the server"
+    }
+}
+
+pub fn gate_value() -> str needs { std.sys.Env } {
+    match std.sys.Env.var(ALLOW_VAR) {
+        .Some(v) => axi_toolkit.pystr.strip(v),
+        .None => "",
+    }
+}
+
+pub fn allowed() -> bool needs { std.sys.Env } {
+    std.text.ascii_lower_str(gate_value()) == ALLOW_VALUE
+}
+
+/// One-line description of the write gate for `home` and `context`.
+pub fn state() -> str needs { std.sys.Env } {
+    let raw = gate_value()
+    if std.text.ascii_lower_str(raw) == ALLOW_VALUE {
+        return "enabled ($ALLOW_VAR=$raw); mutating commands still need $WRITE_FLAG"
+    }
+    if !raw.is_empty() {
+        let rep_raw = axi_toolkit.pystr.repr(raw)
+        let rep_val = axi_toolkit.pystr.repr(ALLOW_VALUE)
+        return "disabled ($ALLOW_VAR is $rep_raw, not $rep_val)"
+    }
+    "disabled (the operator enables them with $ALLOW_VAR=$ALLOW_VALUE)"
+}

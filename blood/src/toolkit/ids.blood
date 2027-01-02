@@ -1,0 +1,308 @@
+/// Identifier parsing and the six `plex://` forms matching `toolkit/ids.py` and `axi_toolkit.plex.ids`.
+namespace plex_axi.toolkit.ids
+
+pub const MEDIA_ID: str = "media-id"
+pub const LEGACY_MEDIA_ID: str = "legacy-media-id"
+pub const RATING_KEY: str = "rating-key"
+pub const NON_ASCII_DIGITS: str = "non-ascii-digits"
+pub const UNRECOGNISED: str = "unrecognised"
+
+pub const STABILITY_NOTE: str = "rating_key is local to this server and changes when an item is re-matched or the library is rebuilt; guid is the identifier that survives, so keep them together"
+
+pub const LOCAL_STABILITY_NOTE: str = "rating_key is local to this server and changes when an item is re-matched or the library is rebuilt; this item's guid is local:// plus that same rating key, so it changes with it -- match this one by artist and title, not by either identifier"
+
+pub struct Reference {
+    pub kind: str
+    pub key: Option<str>
+    pub machine: Option<str>
+    pub raw: str
+}
+
+pub fn Reference.usable(r: Reference) -> bool {
+    r.kind == MEDIA_ID || r.kind == LEGACY_MEDIA_ID || r.kind == RATING_KEY
+}
+
+pub fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_lower_hex(b: u8) -> bool {
+    std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')
+}
+
+/// Convert a Unicode decimal digit scalar to 0..9, or None if not a decimal digit.
+priv fn decimal_digit_value(u: u32) -> Option<u32> {
+    if u >= 0x0030u32 && u <= 0x0039u32 { return .Some(u - 0x0030u32) }
+    if u >= 0xff10u32 && u <= 0xff19u32 { return .Some(u - 0xff10u32) } // Fullwidth
+    if u >= 0x0660u32 && u <= 0x0669u32 { return .Some(u - 0x0660u32) } // Arabic-Indic
+    if u >= 0x06f0u32 && u <= 0x06f9u32 { return .Some(u - 0x06f0u32) } // Extended Arabic-Indic
+    if u >= 0x0966u32 && u <= 0x096fu32 { return .Some(u - 0x0966u32) } // Devanagari
+    if u >= 0x09e6u32 && u <= 0x09efu32 { return .Some(u - 0x09e6u32) } // Bengali
+    if u >= 0x0a66u32 && u <= 0x0a6fu32 { return .Some(u - 0x0a66u32) } // Gurmukhi
+    if u >= 0x0ae6u32 && u <= 0x0aefu32 { return .Some(u - 0x0ae6u32) } // Gujarati
+    if u >= 0x0b66u32 && u <= 0x0b6fu32 { return .Some(u - 0x0b66u32) } // Oriya
+    if u >= 0x0be6u32 && u <= 0x0befu32 { return .Some(u - 0x0be6u32) } // Tamil
+    if u >= 0x0c66u32 && u <= 0x0c6fu32 { return .Some(u - 0x0c66u32) } // Telugu
+    if u >= 0x0ce6u32 && u <= 0x0cefu32 { return .Some(u - 0x0ce6u32) } // Kannada
+    if u >= 0x0d66u32 && u <= 0x0d6fu32 { return .Some(u - 0x0d66u32) } // Malayalam
+    if u >= 0x0e50u32 && u <= 0x0e59u32 { return .Some(u - 0x0e50u32) } // Thai
+    if u >= 0x0ed0u32 && u <= 0x0ed9u32 { return .Some(u - 0x0ed0u32) } // Lao
+    if u >= 0x0f20u32 && u <= 0x0f29u32 { return .Some(u - 0x0f20u32) } // Tibetan
+    if u >= 0x1040u32 && u <= 0x1049u32 { return .Some(u - 0x1040u32) } // Myanmar
+    if u >= 0x17e0u32 && u <= 0x17e9u32 { return .Some(u - 0x17e0u32) } // Khmer
+    .None
+}
+
+priv fn is_non_decimal_unicode_digit(u: u32) -> bool {
+    u == 0x00b2u32 || u == 0x00b3u32 || u == 0x00b9u32
+        || (u >= 0x2070u32 && u <= 0x2079u32)
+        || (u >= 0x2080u32 && u <= 0x2089u32)
+}
+
+/// Check if `s` consists solely of Unicode digits with at least one non-ASCII digit.
+/// Returns `.Some(Option<str>)` where inner `Some` is the ASCII decimal conversion when valid.
+priv fn check_non_ascii_digits(s: str) -> Option<Option<str>> {
+    if s.is_empty() || std.text.is_ascii(s) {
+        return .None
+    }
+    let all_decimal = true
+    let ascii_digits = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let u: u32 = d.c
+        if decimal_digit_value(u) is .Some(val) {
+            std.text.push_u64(mut ascii_digits, val.to_u64())
+        } else if is_non_decimal_unicode_digit(u) {
+            all_decimal = false
+        } else {
+            return .None
+        }
+        i += d.len
+    }
+    if all_decimal {
+        let parsed: Option<u64> = try std.num.parse_u64(ascii_digits)
+        if parsed is .Some(n) {
+            let norm = ""
+            std.text.push_u64(mut norm, n)
+            return .Some(.Some(move norm))
+        }
+        return .Some(.Some(move ascii_digits))
+    }
+    .Some(.None)
+}
+
+pub fn parse_reference(raw: str) -> Reference {
+    let value = axi_toolkit.pystr.strip(raw)
+    if check_non_ascii_digits(value) is .Some(key_opt) {
+        return Reference {
+            kind: NON_ASCII_DIGITS,
+            key: move key_opt,
+            machine: .None,
+            raw: move value,
+        }
+    }
+    if value.starts_with("plex://") {
+        let rest = value[7..value.len()]
+        if (try rest.find("/")).ok() is .Some(slash) {
+            let machine = rest[0..slash]
+            let key = rest[slash + 1u64..rest.len()]
+            if machine.len() >= 8u64 && is_ascii_digits(key) {
+                let all_hex = for i in 0..machine.len() {
+                    if !is_ascii_hex(machine.byte(i)) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_hex {
+                    return Reference {
+                        kind: MEDIA_ID,
+                        key: .Some(key.clone()),
+                        machine: .Some(machine.clone()),
+                        raw: move value,
+                    }
+                }
+            }
+        } else if is_ascii_digits(rest) {
+            return Reference {
+                kind: LEGACY_MEDIA_ID,
+                key: .Some(rest.clone()),
+                machine: .None,
+                raw: move value,
+            }
+        }
+    }
+    if is_ascii_digits(value) {
+        return Reference {
+            kind: RATING_KEY,
+            key: .Some(value.clone()),
+            machine: .None,
+            raw: move value,
+        }
+    }
+    Reference {
+        kind: UNRECOGNISED,
+        key: .None,
+        machine: .None,
+        raw: move value,
+    }
+}
+
+pub fn same_server(machine: Option<str>, server_machine: str) -> bool {
+    match machine {
+        .None => true,
+        .Some(m) => {
+            if m.is_empty() {
+                true
+            } else {
+                std.text.ascii_lower_str(m) == std.text.ascii_lower_str(server_machine)
+            }
+        },
+    }
+}
+
+pub fn is_local_guid(raw: str) -> bool {
+    let s = axi_toolkit.pystr.strip(raw)
+    s.starts_with("local://") && is_ascii_digits(s[8..s.len()])
+}
+
+pub fn is_catalogue_guid(raw: str) -> bool {
+    let s = axi_toolkit.pystr.strip(raw)
+    let rest = if s.starts_with("plex://artist/") {
+        s[14..s.len()]
+    } else if s.starts_with("plex://album/") {
+        s[13..s.len()]
+    } else if s.starts_with("plex://track/") {
+        s[13..s.len()]
+    } else {
+        return false
+    }
+    if rest.len() != 24u64 {
+        return false
+    }
+    for i in 0..24u64 {
+        if !is_lower_hex(rest.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn stability_note(guid: str) -> str {
+    if !guid.is_empty() && is_local_guid(guid) {
+        LOCAL_STABILITY_NOTE
+    } else {
+        STABILITY_NOTE
+    }
+}
+
+pub fn validate_rating_key(
+    raw: str,
+    command: Vec<str>,
+) -> str fails { axi_toolkit.errors.AxiError } {
+    let value = axi_toolkit.pystr.strip(raw)
+    if is_ascii_digits(value) {
+        return value
+    }
+    let rep = axi_toolkit.pystr.repr(value)
+    if is_catalogue_guid(value) {
+        fail plex_axi.errors.usage(
+            "$rep is a guid, not a rating key",
+            "GUID_NOT_RATING_KEY",
+            [
+                "A guid names an item in Plex's catalogue; a rating key names a row on this server",
+                "Run `plex-axi search --track '<title>'` to get this server's rating key",
+            ],
+        )
+    }
+    if is_local_guid(value) {
+        let num = value[8..value.len()]
+        let cmd_str = std.text.join(command, " ")
+        fail plex_axi.errors.usage(
+            "$rep is a guid, not a rating key",
+            "GUID_NOT_RATING_KEY",
+            [
+                "Plex gives an item it never matched a `local://` guid, which is this server's rating key with a scheme in front of it",
+                "Run `plex-axi $cmd_str $num`",
+            ],
+        )
+    }
+    if value.starts_with("plex://") {
+        let cmd_str = std.text.join(command, " ")
+        fail plex_axi.errors.usage(
+            "$rep is a media id, not a rating key",
+            "MEDIA_ID_NOT_RATING_KEY",
+            [
+                "Pass the number after the last slash, which is what `rating_key:` reports",
+                "Run `plex-axi $cmd_str <rating_key>`",
+            ],
+        )
+    }
+    let cmd_str = std.text.join(command, " ")
+    fail plex_axi.errors.usage(
+        "a rating key is a number, got $rep",
+        "BAD_RATING_KEY",
+        [
+            "Run `plex-axi $cmd_str <rating_key>`",
+            "Run `plex-axi search --artist '<name>'` to find one",
+        ],
+    )
+}
+
+pub fn media_content_id(machine_identifier: str, rating_key: str) -> str {
+    let key = axi_toolkit.pystr.strip(rating_key)
+    "plex://$machine_identifier/$key"
+}
+
+pub fn media_id_for(machine_identifier: str, rating_key: str) -> Option<str> {
+    let key = axi_toolkit.pystr.strip(rating_key)
+    if machine_identifier.is_empty() || !is_ascii_digits(key) {
+        return .None
+    }
+    .Some(media_content_id(machine_identifier, key))
+}
+
+pub fn handoff(machine_identifier: str, rating_key: str, guid: str) -> axi_toolkit.toon.Value {
+    let mid = media_content_id(machine_identifier, rating_key)
+    let rk: i64 = (try std.num.parse_i64(axi_toolkit.pystr.strip(rating_key))).ok() ?? 0i64
+    let note = stability_note(guid)
+    .Object {
+        entries: [
+            axi_toolkit.toon.Entry { key: "media_id", value: .Str { value: move mid } },
+            axi_toolkit.toon.Entry { key: "rating_key", value: .Int { value: rk } },
+            axi_toolkit.toon.Entry { key: "guid", value: .Str { value: guid.clone() } },
+            axi_toolkit.toon.Entry { key: "note", value: .Str { value: move note } },
+        ],
+    }
+}
+
+test "ids parse_reference and stability_note" {
+    let r1 = parse_reference("111")
+    assert r1.kind == RATING_KEY && r1.key == .Some("111") && r1.usable()
+
+    let r2 = parse_reference("plex://0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f/111")
+    assert r2.kind == MEDIA_ID && r2.key == .Some("111") && r2.usable()
+    assert same_server(r2.machine, "0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F")
+
+    let r3 = parse_reference("plex://track/111")
+    assert r3.kind == UNRECOGNISED && !r3.usable()
+
+    let r4 = parse_reference("\u{ff11}\u{ff11}\u{ff11}")
+    assert r4.kind == NON_ASCII_DIGITS && r4.key == .Some("111")
+
+    assert stability_note("local://122") == LOCAL_STABILITY_NOTE
+    assert stability_note("plex://track/a1b2c3d4e5f60718293c0111") == STABILITY_NOTE
+}

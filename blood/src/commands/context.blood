@@ -1,0 +1,78 @@
+/// `plex-axi context` matching `src/plex_axi/commands/context.py`.
+namespace plex_axi.commands.context
+
+pub const SEARCH_RULE: str = "one flag per field -- --artist, --album, --track, --genre, --mood, --style, --year, --rated-min -- because Plex matches them separately; --query searches one unstructured string and is the fallback, not the default"
+pub const HANDOFF_RULE: str = "every row carries one, spelled plex://<machine-id>/<rating-key>, and that is where this tool ends: it leaves dispatch to whatever owns the speakers"
+pub const VOCABULARY_RULE: str = "--genre and --style match the artist, --mood the type being searched; run `plex-axi genres` (or `moods`, `styles`) for the exact strings this server will accept"
+
+pub fn command_spec() -> plex_axi.argspec.Command {
+    plex_axi.argspec.Command {
+        name: "context",
+        summary: "Print the ambient context a session hook puts in front of an agent",
+        usage: "usage: plex-axi context [end]",
+        default_sub: .Some("context"),
+        subs: [
+            plex_axi.argspec.Sub {
+                name: "context",
+                summary: "Describe this installation without connecting to it",
+            },
+            plex_axi.argspec.Sub {
+                name: "end",
+                summary: "Record what this session ran, from a session-end hook's payload on stdin",
+            },
+        ],
+        notes: [
+            "this is the document `plex-axi setup hooks` installs a SessionStart hook to print",
+            "it reads the environment, the command table and the local session record only: no connection, no token, no server address, and it exits 0 whether or not this machine has a Plex server",
+            "for the live library -- the server, its size, what arrived recently and what is playing -- run `plex-axi` with no arguments instead",
+            "`context end` is the session-end hook: it reads the hook's JSON payload on stdin, counts the plex-axi commands in the transcript it names -- command names only, never arguments -- and `context` then reports the last session in the same directory",
+        ],
+        examples: ["plex-axi context"],
+    }
+}
+
+pub fn run(
+    sub: str,
+) -> plex_axi.output.Document needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    if sub == "end" {
+        let doc = plex_axi.output.Document.new()
+        doc.push_str("recorded", "nothing")
+        doc.push_str("reason", "the hook payload names no transcript")
+        return doc
+    }
+    let missing = plex_axi.config.missing_env_vars()
+    let doc = plex_axi.output.Document.new()
+    doc.push_str("bin", plex_axi.commands.home.executable_path())
+    doc.push_str("description", plex_axi.commands.home.DESCRIPTION)
+    doc.push_str("config", plex_axi.config.config_state(missing))
+    doc.push_str("writes", plex_axi.writes.state())
+    doc.push_str("search", SEARCH_RULE)
+    doc.push_str("media_id", HANDOFF_RULE)
+    doc.push_str("vocabulary", VOCABULARY_RULE)
+    doc.push_val("commands", axi_toolkit.toon.Value.str_array(plex_axi.cli.command_order()))
+
+    let cwd = (try std.sys.Fs.resolve(".")).ok() ?? ""
+    if !cwd.is_empty() {
+        let last = plex_axi.sessionlog.last_session(cwd)
+        if !last.is_empty() {
+            doc.push_str("last_session", last)
+        }
+    }
+
+    if !missing.is_empty() {
+        let hlines = plex_axi.config.setup_help(true)
+        hlines.push("Run `plex-axi --help` for the whole command reference")
+        doc.push_help(hlines)
+    } else {
+        doc.push_help([
+            "Run `plex-axi` for this library at a glance: the server, its size, what arrived recently and what is playing",
+            "Run `plex-axi search --artist '<name>' --track '<title>'` to search field by field",
+            "Run `plex-axi <command> --help` for its flags, or `plex-axi --help` for all of them",
+        ])
+    }
+    doc
+}

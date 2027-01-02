@@ -1,0 +1,36 @@
+Package {
+    name: "plex_axi"
+    version: "0.9.1"
+    toolchain: "0.0.30"
+    entry: "plex_axi.main"
+    src: "src"
+    deps: [
+        Dep {
+            name: "axi_toolkit"
+            source: .Git {
+                url: "https://github.com/dmealing/axi-toolkit.git"
+                rev: "da4adebd8b6c2122af0a22dfd6657b6269380d46"
+                path: "blood/axi_toolkit"
+            }
+            caps: [.Clock, .Env, .Process, .Stdio]
+        }
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep {
+            name: "tls"
+            source: .Blood
+            caps: [.Fs]
+        }
+        Dep {
+            name: "xml"
+            source: .Blood
+        }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

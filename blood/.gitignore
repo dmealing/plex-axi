@@ -1,0 +1,7 @@
+# Local Blood toolchain, Clang, store, caches, fetched toolkit, and build outputs.
+.toolchain/
+.blood/
+.blood-store/
+.deps/
+target/
+build/

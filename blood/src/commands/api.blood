@@ -1,0 +1,504 @@
+/// `plex-axi api <path>` matching `src/plex_axi/commands/api.py`.
+namespace plex_axi.commands.api
+
+pub const MAX_DEPTH: u64 = 3
+pub const MAX_CHILDREN: u64 = 20
+pub const DEPTH_CEILING: u64 = 8
+
+pub fn command_spec() -> plex_axi.argspec.Command {
+    plex_axi.argspec.Command {
+        name: "api",
+        summary: "Make an authenticated GET to any Plex API path",
+        usage: "usage: plex-axi api [GET] <path> [flags]",
+        default_sub: .Some("api"),
+        subs: [
+            plex_axi.argspec.Sub {
+                name: "api",
+                args: ["[method-or-path]", "[path]"],
+                flags: [
+                    plex_axi.argspec.Flag {
+                        name: "--query",
+                        metavar: "<key=value>",
+                        repeat: true,
+                        note: "query string parameter",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--depth",
+                        metavar: "<n>",
+                        default_val: .Some("3"),
+                        note: "how deep to render nested XML",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--full",
+                        boolean: true,
+                        note: "render every child and every value whole, instead of the first 20 of each and an 800-character preview",
+                    },
+                ],
+                summary: "Request a Plex API path",
+            },
+        ],
+        notes: [
+            "the method is GET, spelled out or omitted; a HEAD is refused because it has no body to render",
+            "write methods are refused here even when writes are enabled: a mutation goes through a typed command that can validate and preview it, and several Plex write endpoints are destructive",
+            "a path that changes something merely by being requested is refused too: Plex's action and client-command paths, and anything ending in refresh, analyze, emptyTrash, optimize, match or unmatch",
+            "the token is sent as a header and never appears in the path this prints; an attribute the server names as a credential is printed as <redacted>",
+            "paths are absolute: `library/sections` is refused, `/library/sections` is the path",
+            "output is bounded by size as well as depth: past 20 children of one tag the rest are counted, and a long value is previewed with its full length; `--full` lifts both",
+        ],
+        examples: [
+            "plex-axi api /",
+            "plex-axi api /library/sections",
+            "plex-axi api /status/sessions",
+            "plex-axi api /library/sections/1/all --query type=10 --query limit=5",
+        ],
+    }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn cmp_pair_key(a: (str, str), b: (str, str)) -> Ordering {
+    cmp_str(a.0, b.0)
+}
+
+priv fn absolute_path(path: str) -> str fails { axi_toolkit.errors.AxiError } {
+    if path.starts_with("/") {
+        return path.clone()
+    }
+    if path.contains("://") {
+        let target = "/"
+        if (try path.find("://")).ok() is .Some(scheme_end) {
+            let after_scheme = path[scheme_end + 3u64..path.len()]
+            if (try after_scheme.find("/")).ok() is .Some(slash) {
+                let tail = after_scheme[slash..after_scheme.len()]
+                let no_frag = match (try tail.find("#")).ok() {
+                    .Some(h) => tail[0..h].clone(),
+                    .None => tail.clone(),
+                }
+                if !no_frag.is_empty() {
+                    target = move no_frag
+                }
+            }
+        }
+        let q = plex_axi.commands.common.shlex_quote(target)
+        fail plex_axi.errors.usage(
+            "`api` takes a path on the configured server, not a URL",
+            "RELATIVE_PATH",
+            [
+                "Run `plex-axi api $q`",
+                "The server is the one PLEX_URL names; `api` cannot address another",
+            ],
+        )
+    }
+    let trimmed = path.clone()
+    while trimmed.starts_with("/") {
+        trimmed = trimmed[1..trimmed.len()].clone()
+    }
+    let q = plex_axi.commands.common.shlex_quote("/$trimmed")
+    let rep = axi_toolkit.pystr.repr(path)
+    fail plex_axi.errors.usage(
+        "a Plex API path begins with a slash, got $rep",
+        "RELATIVE_PATH",
+        [
+            "Run `plex-axi api $q`",
+            "Run `plex-axi api /` to see what this server answers at the root",
+        ],
+    )
+}
+
+priv fn method_and_path(positionals: Vec<str>) -> (str, str) fails { axi_toolkit.errors.AxiError } {
+    if positionals.is_empty() {
+        fail plex_axi.errors.usage(
+            "a path is required",
+            "MISSING_PATH",
+            ["Run `plex-axi api /`", "Run `plex-axi api /library/sections`"],
+        )
+    }
+    let head = std.text.ascii_upper_str(positionals[0])
+    if head == "POST" || head == "PUT" || head == "PATCH" || head == "DELETE" {
+        fail plex_axi.errors.usage(
+            "$head is not available: `api` is read-only whatever else is enabled",
+            "READ_ONLY",
+            [
+                "Run `plex-axi api GET <path>` to read the same resource",
+                "Run `plex-axi rate --help` or `plex-axi playlist --help` for the writes this tool does offer, each gated and previewable",
+            ],
+        )
+    }
+    if head == "HEAD" {
+        fail plex_axi.errors.usage(
+            "$head is not available: plex-axi renders response bodies, and a $head has none",
+            "UNSUPPORTED_METHOD",
+            ["Run `plex-axi api GET <path>` to read the resource"],
+        )
+    }
+    if head == "OPTIONS" || head == "TRACE" || head == "CONNECT" {
+        fail plex_axi.errors.usage(
+            "$head is not available: `api` issues GET and nothing else",
+            "UNSUPPORTED_METHOD",
+            ["Run `plex-axi api GET <path>` to read the resource"],
+        )
+    }
+    if head == "GET" {
+        if positionals.len() < 2u64 {
+            fail plex_axi.errors.usage(
+                "a path is required after $head",
+                "MISSING_PATH",
+                ["Run `plex-axi api $head /library/sections`"],
+            )
+        }
+        return (move head, absolute_path(positionals[1])?)
+    }
+    if positionals.len() > 1u64 {
+        let rep = axi_toolkit.pystr.repr(positionals[1])
+        let hint = if positionals[0].starts_with("/") {
+            let q = plex_axi.commands.common.shlex_quote(positionals[0])
+            "Run `plex-axi api $q`"
+        } else {
+            "Run `plex-axi api GET <path>`"
+        }
+        fail plex_axi.errors.usage(
+            "unexpected argument $rep",
+            "UNEXPECTED_ARGUMENT",
+            [
+                "`api` takes one path, with the method GET before it or left out",
+                move hint,
+            ],
+        )
+    }
+    ("GET", absolute_path(positionals[0])?)
+}
+
+priv fn split_inline_query(raw_path: str) -> (str, Vec<(str, str)>) {
+    let no_frag = match (try raw_path.find("#")).ok() {
+        .Some(h) => raw_path[0..h].clone(),
+        .None => raw_path.clone(),
+    }
+    let q_idx = (try no_frag.find("?")).ok()
+    let plain = match q_idx {
+        .Some(i) => no_frag[0..i].clone(),
+        .None => return (move no_frag, []),
+    }
+    let qstr = no_frag[(q_idx ?? 0u64) + 1u64..no_frag.len()].clone()
+    let pairs: Vec<(str, str)> = []
+    if !qstr.is_empty() {
+        for part in qstr.split("&") {
+            if part.is_empty() {
+                continue
+            }
+            let p_owned = part.clone()
+            let kv = match (try p_owned.find("=")).ok() {
+                .Some(eq) => (
+                    plex_axi.toolkit.shapes.percent_unquote(p_owned[0..eq].clone().replace("+", " ")),
+                    plex_axi.toolkit.shapes.percent_unquote(p_owned[eq + 1u64..p_owned.len()].clone().replace("+", " ")),
+                ),
+                .None => (plex_axi.toolkit.shapes.percent_unquote(p_owned.replace("+", " ")), ""),
+            }
+            let replaced = for i in 0..pairs.len() {
+                if pairs[i].0 == kv.0 {
+                    pairs[i] = (kv.0.clone(), kv.1.clone())
+                    break true
+                }
+            } else {
+                false
+            }
+            if !replaced {
+                pairs.push(move kv)
+            }
+        }
+    }
+    (move plain, move pairs)
+}
+
+priv fn merge_pairs(base: Vec<(str, str)>, overlay: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in base {
+        out.push((p.0.clone(), p.1.clone()))
+    }
+    for p in overlay {
+        let replaced = for i in 0..out.len() {
+            if out[i].0 == p.0 {
+                out[i] = (p.0.clone(), p.1.clone())
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            out.push((p.0.clone(), p.1.clone()))
+        }
+    }
+    out
+}
+
+priv fn parse_depth(raw: Option<str>) -> u64 fails { axi_toolkit.errors.AxiError } {
+    let s = match raw {
+        .Some(v) => v,
+        .None => return MAX_DEPTH,
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(axi_toolkit.pystr.strip(s))
+    let value = match parsed {
+        .Some(n) => n,
+        .None => {
+            let rep = axi_toolkit.pystr.repr(s)
+            fail plex_axi.errors.usage(
+                "--depth needs a whole number, got $rep",
+                "BAD_DEPTH",
+                ["Run the command again with `--depth $MAX_DEPTH`"],
+            )
+        },
+    }
+    if value < 0i64 || value.to_u64() > DEPTH_CEILING {
+        fail plex_axi.errors.usage(
+            "--depth is between 0 and $DEPTH_CEILING, got $value",
+            "BAD_DEPTH",
+            ["Run the command again with `--depth $MAX_DEPTH`"],
+        )
+    }
+    value.to_u64()
+}
+
+priv fn reject_token_in_query(query: Vec<(str, str)>) fails { axi_toolkit.errors.AxiError } {
+    for p in query {
+        let norm = std.text.ascii_lower_str(p.0).replace("_", "-")
+        if norm == "x-plex-token" || norm == "token" {
+            fail plex_axi.errors.usage(
+                "the query parameter ${p.0} would put a credential in a URL",
+                "TOKEN_IN_QUERY",
+                ["The token is already sent as a header, from PLEX_TOKEN; drop the parameter"],
+            )
+        }
+    }
+}
+
+priv fn refuse_action(path: str) fails { axi_toolkit.errors.AxiError } {
+    if plex_axi.toolkit.shapes.has_dot_segments(path) {
+        let rep = axi_toolkit.pystr.repr(path)
+        fail plex_axi.errors.usage(
+            "a Plex API path has no `.` or `..` segment, got $rep",
+            "BAD_PATH",
+            ["Run `plex-axi api /library/sections` for the paths below a section"],
+        )
+    }
+    if plex_axi.toolkit.shapes.acts_on_get(path) {
+        fail plex_axi.errors.usage(
+            "$path changes something on the server when it is requested, and `api` only reads",
+            "STATE_CHANGING_PATH",
+            [
+                "Plex acts on a GET at this path: ratings, play counts, scans and commands relayed to a client are all requests of that kind",
+                "Run `plex-axi rate --help` or `plex-axi playlist --help` for the writes this tool does offer, each gated and previewable",
+            ],
+        )
+    }
+}
+
+@derive(Copy)
+priv struct Truncation {
+    depth: bool = false
+    size: bool = false
+}
+
+priv fn render_element(
+    el: plex_axi.plex.Element,
+    depth: u64,
+    full: bool,
+    mut seen: Truncation,
+) -> axi_toolkit.toon.Value needs { axi_toolkit.redact.Boundary } {
+    let entries: Vec<axi_toolkit.toon.Entry> = []
+    for a in el.attrs {
+        if !a.value.is_empty() && plex_axi.toolkit.shapes.is_credential_name(a.name) {
+            plex_axi.output.register_secret_min(a.value, 4u64)
+            entries.push(axi_toolkit.toon.Entry {
+                key: a.name.clone(),
+                value: .Str { value: plex_axi.output.REDACTED },
+            })
+            continue
+        }
+        let val = a.value.clone()
+        if !full && std.text.char_count(val) > plex_axi.commands.common.PREVIEW_CHARS {
+            let tr = plex_axi.output.truncate(val, plex_axi.commands.common.PREVIEW_CHARS, "")
+            val = tr.0
+            seen.size = true
+        }
+        entries.push(axi_toolkit.toon.Entry { key: a.name.clone(), value: .Str { value: move val } })
+    }
+
+    if !el.children.is_empty() && depth > 0u64 {
+        let tag_order: Vec<str> = []
+        for child in el.children {
+            if !tag_order.contains(child.tag) {
+                tag_order.push(child.tag.clone())
+            }
+        }
+        for tag in tag_order {
+            let rendered_children: Vec<axi_toolkit.toon.Value> = []
+            let total_for_tag: u64 = 0
+            for child in el.children {
+                if child.tag != tag {
+                    continue
+                }
+                total_for_tag += 1u64
+                if full || rendered_children.len() < MAX_CHILDREN {
+                    rendered_children.push(render_element(child, depth - 1u64, full, mut seen))
+                }
+            }
+            let shown_len = rendered_children.len()
+            entries.push(axi_toolkit.toon.Entry {
+                key: tag.clone(),
+                value: .Array { items: move rendered_children },
+            })
+            if shown_len < total_for_tag {
+                seen.size = true
+                entries.push(axi_toolkit.toon.Entry {
+                    key: "_$tag",
+                    value: .Str { value: "$shown_len of $total_for_tag shown" },
+                })
+            }
+        }
+    } else if !el.children.is_empty() {
+        seen.depth = true
+        let counts: Map<str, u64> = Map.new()
+        let tags: Vec<str> = []
+        for child in el.children {
+            if !tags.contains(child.tag) {
+                tags.push(child.tag.clone())
+            }
+            let c = counts.lookup(child.tag) ?? 0u64
+            counts.insert(child.tag.clone(), c + 1u64)
+        }
+        tags.sort_by { a, b => cmp_str(a, b) }
+        let parts: Vec<str> = []
+        for t in tags {
+            let c = counts.lookup(t) ?? 0u64
+            parts.push("$t x$c")
+        }
+        entries.push(axi_toolkit.toon.Entry {
+            key: "_children",
+            value: .Str { value: std.text.join(parts, ", ") },
+        })
+    }
+    .Object { entries: move entries }
+}
+
+priv fn invocation_str(path: str, sorted_query: Vec<(str, str)>) -> str {
+    let qpath = plex_axi.commands.common.shlex_quote(path)
+    let out = "plex-axi api $qpath"
+    for p in sorted_query {
+        let qp = plex_axi.commands.common.shlex_quote("${p.0}=${p.1}")
+        out.push(" --query ")
+        out.push(qp)
+    }
+    out
+}
+
+pub fn run(
+    mut ctx: plex_axi.cli.Context,
+    parsed: plex_axi.argspec.Parsed,
+) -> plex_axi.output.Document needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let mp = method_and_path(parsed.positionals)?
+    let method = mp.0
+    let sp = split_inline_query(mp.1)
+    let path = sp.0
+    let flag_pairs = plex_axi.commands.common.parse_pairs(parsed.get_list("query"), "--query")?
+    let query = merge_pairs(sp.1, flag_pairs)
+    let depth = parse_depth(parsed.get_str("depth"))?
+    reject_token_in_query(query)?
+    refuse_action(path)?
+
+    let server = ctx.get_server()?
+    plex_axi.output.debug("$method $path")
+
+    let res = try server.query(path, query, [])
+    let data = match res {
+        .Ok(el) => move el,
+        .Err(err) => {
+            if err is .Malformed { kind } {
+                if kind == plex_axi.toolkit.shapes.EMPTY {
+                    let doc = plex_axi.output.Document.new()
+                    doc.push_val(
+                        "request",
+                        .Object {
+                            entries: [
+                                axi_toolkit.toon.Entry { key: "method", value: .Str { value: method.clone() } },
+                                axi_toolkit.toon.Entry { key: "path", value: .Str { value: path.clone() } },
+                            ],
+                        },
+                    )
+                    doc.push_str("result", "$method succeeded with an empty response")
+                    return doc
+                }
+                fail plex_axi.errors.connection_failed(
+                    "the path $path answered, but not with XML this command can render",
+                    "NOT_XML",
+                    [
+                        "Artwork, media parts and a few status paths answer with an image, audio or JSON rather than a container; `api` renders containers only",
+                        "Run `plex-axi api /library/sections` for a path that answers with one",
+                    ],
+                )
+            }
+            fail plex_axi.plex.translate(
+                err,
+                "the path $path",
+                [
+                    "Run `plex-axi api /` to confirm the server answers at all",
+                    "Run `plex-axi api /library/sections` to list the paths below a section",
+                ],
+            )
+        },
+    }
+
+    let sorted_q: Vec<(str, str)> = []
+    for p in query {
+        sorted_q.push((p.0.clone(), p.1.clone()))
+    }
+    sorted_q.sort_by { a, b => cmp_pair_key(a, b) }
+
+    let req_entries: Vec<axi_toolkit.toon.Entry> = [
+        axi_toolkit.toon.Entry { key: "method", value: .Str { value: method.clone() } },
+        axi_toolkit.toon.Entry { key: "path", value: .Str { value: path.clone() } },
+    ]
+    if !sorted_q.is_empty() {
+        let qparts: Vec<str> = []
+        for p in sorted_q {
+            qparts.push("${p.0}=${p.1}")
+        }
+        req_entries.push(axi_toolkit.toon.Entry {
+            key: "query",
+            value: .Str { value: std.text.join(qparts, ", ") },
+        })
+    }
+
+    let seen = Truncation {}
+    let rendered = render_element(data, depth, parsed.get_bool("full"), mut seen)
+
+    let doc = plex_axi.output.Document.new()
+    doc.push_val("request", .Object { entries: move req_entries })
+    doc.push_val("result", move rendered)
+
+    let again = invocation_str(path, sorted_q)
+    let hlines: Vec<str> = []
+    if seen.depth && depth < DEPTH_CEILING {
+        let deeper = if depth + 2u64 < DEPTH_CEILING { depth + 2u64 } else { DEPTH_CEILING }
+        hlines.push("Run `$again --depth $deeper` to expand the elements summarised as `_children`")
+    }
+    if seen.size {
+        hlines.push("Run `$again --full` for every child and every value whole")
+    }
+    hlines.push("A typed command exists for search, detail, genres, similar, recent and sessions")
+    doc.push_help(hlines)
+    doc
+}

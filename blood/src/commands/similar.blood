@@ -1,0 +1,226 @@
+/// `plex-axi similar <key>` matching `src/plex_axi/commands/similar.py`.
+namespace plex_axi.commands.similar
+
+pub const DEFAULT_LIMIT: u64 = 20
+
+pub fn command_spec() -> plex_axi.argspec.Command {
+    plex_axi.argspec.Command {
+        name: "similar",
+        summary: "List tracks Plex's analysis finds sonically similar, with distances",
+        usage: "usage: plex-axi similar <rating_key> [flags]",
+        default_sub: .Some("similar"),
+        subs: [
+            plex_axi.argspec.Sub {
+                name: "similar",
+                args: ["<rating_key>"],
+                flags: [
+                    plex_axi.argspec.Flag {
+                        name: "--limit",
+                        metavar: "<n>",
+                        default_val: .Some("20"),
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--max-distance",
+                        metavar: "<0.0-1.0>",
+                        note: "smaller is closer; the server's own default is 0.25",
+                    },
+                    plex_axi.argspec.Flag {
+                        name: "--fields",
+                        metavar: "<a,b,c>",
+                        note: "replaces the default columns",
+                    },
+                ],
+                summary: "Find sonically similar tracks",
+            },
+        ],
+        notes: [
+            "distance is the server's own sonic distance: 0 is identical, larger is further away",
+            "a seed with no `analysis` version has not been analysed and can return nothing at all",
+        ],
+        examples: [
+            "plex-axi similar 12345",
+            "plex-axi similar 12345 --max-distance 0.1 --limit 5",
+        ],
+    }
+}
+
+priv fn parse_distance(raw: Option<str>) -> Option<f64> fails { axi_toolkit.errors.AxiError } {
+    let s = match raw {
+        .Some(v) => if v.is_empty() { return .None } else { v },
+        .None => return .None,
+    }
+    let parsed = (try std.num.parse_f64(axi_toolkit.pystr.strip(s))).ok()
+    let value = match parsed {
+        .Some(v) => {
+            if std.f64.is_nan(v) || std.f64.is_infinite(v) {
+                let rep = axi_toolkit.pystr.repr(s)
+                fail plex_axi.errors.usage(
+                    "--max-distance needs a number between 0 and 1, got $rep",
+                    "BAD_DISTANCE",
+                    ["Run the command again with `--max-distance 0.25`"],
+                )
+            }
+            v
+        },
+        .None => {
+            let rep = axi_toolkit.pystr.repr(s)
+            fail plex_axi.errors.usage(
+                "--max-distance needs a number between 0 and 1, got $rep",
+                "BAD_DISTANCE",
+                ["Run the command again with `--max-distance 0.25`"],
+            )
+        },
+    }
+    if value < 0.0 || value > 1.0 {
+        let g = plex_axi.errors.fmt_g(value)
+        fail plex_axi.errors.usage(
+            "--max-distance is between 0 and 1, got $g",
+            "BAD_DISTANCE",
+            ["Run the command again with `--max-distance 0.25`"],
+        )
+    }
+    .Some(value)
+}
+
+priv fn distance_val(item: plex_axi.plex.Element) -> axi_toolkit.toon.Value {
+    match item.attr_f64("distance") {
+        .None => .Null,
+        .Some(v) => {
+            let r = std.f64.round_ties_even(v * 10000.0) / 10000.0
+            .Num { value: r }
+        },
+    }
+}
+
+priv fn strip_dash_space(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && (s.byte(start) == ' ' || s.byte(start) == '-') {
+        start += 1u64
+    }
+    let end = s.len()
+    while end > start && (s.byte(end - 1u64) == ' ' || s.byte(end - 1u64) == '-') {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+pub fn run(
+    mut ctx: plex_axi.cli.Context,
+    parsed: plex_axi.argspec.Parsed,
+) -> plex_axi.output.Document needs {
+    http.Client,
+    plex_axi.output.DebugLog,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    axi_toolkit.redact.Boundary,
+} fails { axi_toolkit.errors.AxiError } {
+    let ref_key = plex_axi.commands.common.parse_key(parsed.positionals[0], ["similar"])?
+    let limit = plex_axi.commands.common.parse_limit(parsed.get_str("limit"), DEFAULT_LIMIT, 500u64)?
+    let max_distance = parse_distance(parsed.get_str("max_distance"))?
+
+    let server = ctx.get_server()?
+    let key = ref_key.confirm(server.machine_identifier)?
+
+    let seed_container = try {
+        server.query_container("/library/metadata/$key", [], 0u64, 100u64)?
+    } catch {
+        err => fail plex_axi.plex.translate(
+            err,
+            "track $key",
+            ["Run `plex-axi search --track '<title>'` to find a rating key"],
+        ),
+    }
+
+    if seed_container.children.is_empty() {
+        fail plex_axi.errors.not_found(
+            "track $key was not found on this server",
+            "NOT_FOUND",
+            ["Run `plex-axi search --track '<title>'` to find a rating key"],
+        )
+    }
+
+    let seed = seed_container.children[0]
+    let found = seed.attr("type") ?? "item"
+    if found.is_empty() {
+        found = "item"
+    }
+    if found != "track" {
+        let fa = plex_axi.commands.common.article(found)
+        fail plex_axi.errors.general(
+            "$key is $fa $found, and sonic similarity is per track",
+            "WRONG_ITEM_TYPE",
+            ["Run `plex-axi search --artist '<name>' --type track` to find a track key"],
+        )
+    }
+
+    let lim_s = ""
+    std.text.push_u64(mut lim_s, limit)
+    let pairs: Vec<(str, str)> = [("includeGuids", "1"), ("limit", move lim_s)]
+    if max_distance is .Some(md) {
+        pairs.push(("maxDistance", plex_axi.errors.fmt_g(md)))
+    }
+
+    let near_container = try {
+        server.query_container("/library/metadata/$key/nearest", pairs, 0u64, 100u64)?
+    } catch {
+        err => fail plex_axi.plex.translate(
+            err,
+            "the sonic neighbours of that track",
+            [
+                "Run `plex-axi track $key` to check its `analysis` version first",
+                "Sonic analysis is a server-side feature; an unanalysed library has no neighbours",
+            ],
+        ),
+    }
+
+    let items: Vec<plex_axi.plex.Element> = []
+    for child in move std.mem.take(mut near_container.children) {
+        if child.tag == "Track" {
+            items.push(move child)
+        }
+    }
+
+    let rows: Vec<axi_toolkit.toon.Value> = []
+    for item in items {
+        let row = plex_axi.music.track_row(item, server.machine_identifier)
+        if row is .Object { entries } {
+            entries.push(axi_toolkit.toon.Entry { key: "distance", value: distance_val(item) })
+            rows.push(.Object { entries: move entries })
+        }
+    }
+
+    let fields = plex_axi.commands.common.select_fields(
+        parsed.get_str("fields"),
+        plex_axi.model.rows.available_fields("similar"),
+        move plex_axi.model.rows.default_fields("similar"),
+    )?
+
+    let seed_title = seed.attr_or("title", "")
+    let seed_artist = seed.attr_or("grandparentTitle", "")
+    let seed_label = strip_dash_space("$seed_title - $seed_artist")
+
+    let doc = plex_axi.output.Document.new()
+    doc.push_str("seed", seed_label)
+    doc.push_str("count", "${rows.len()} returned")
+    if max_distance is .Some(md) {
+        doc.push_str("max_distance", plex_axi.errors.fmt_g(md))
+    }
+
+    if rows.is_empty() {
+        doc.push_str("tracks", "0 sonically similar tracks")
+        doc.push_help([
+            "Run `plex-axi track $key` and read `analysis`: a version number means it was analysed, anything else means this seed has nothing to work from",
+            "Run the same command with a larger `--max-distance` to widen the search",
+        ])
+        return doc
+    }
+
+    doc.push_val("tracks", plex_axi.commands.common.project(rows, fields))
+    doc.push_help([
+        "Run `plex-axi track <key>` for a result's tags, analysis version and file details",
+        "Run `plex-axi similar $key --fields distance,key,title,artist` for who each one is by",
+        "distance is the server's own measure; sort order is the server's, closest first",
+    ])
+    doc
+}

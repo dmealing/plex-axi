@@ -1,0 +1,329 @@
+/// Pure music filter rules, stars arithmetic, date/sort parsing, and search helpers.
+/// Matches `src/plex_axi/toolkit/search.py` and `axi_toolkit.plex.filters`.
+namespace plex_axi.toolkit.search
+
+pub const POINTS_PER_STAR: f64 = 2.0
+pub const BARE_OPERATOR: str = "="
+pub const RATING_OPERATOR: str = ">"
+pub const PERFORMER_FIELD: str = "track.originalTitle"
+pub const PERFORMER_TITLE: str = "Track Artist"
+pub const ANALYSIS_SETTING: str = "musicAnalysis"
+pub const NEAREST_PATH: str = "/hubs/search"
+pub const NEAREST_SHOWN: u64 = 3
+
+pub const RATED_MIN_ZERO_NOTE: str = "--rated-min 0 is the bottom of the scale, so no rating filter was applied: this is every item, rated or not. Run `--rated-min 0.5` for the rated ones"
+
+pub fn libtypes() -> Vec<str> {
+    ["track", "album", "artist"]
+}
+
+pub fn text_flags() -> Vec<str> {
+    ["artist", "album", "track"]
+}
+
+pub fn preferences_path(section_key: str) -> str {
+    "/library/sections/$section_key/prefs"
+}
+
+pub fn field_for_flag(flag: str, libtype: str) -> str {
+    match flag {
+        "artist" => "artist.title",
+        "album" => "album.title",
+        "track" => "track.title",
+        "genre" => "artist.genre",
+        "style" => "artist.style",
+        "mood" => "$libtype.mood",
+        "year" => "album.year",
+        _ => "$libtype.$flag",
+    }
+}
+
+/// Convert Plex 0-10 userRating string into a TOON `Value` (`Null`, `Int`, or `Num`).
+pub fn stars_value(raw: Option<str>) -> axi_toolkit.toon.Value {
+    match raw {
+        .None => .Null,
+        .Some(s) => {
+            if s.is_empty() {
+                return .Null
+            }
+            let parsed = (try std.num.parse_f64(s)).ok()
+            match parsed {
+                .None => .Null,
+                .Some(v) => {
+                    let st = v / POINTS_PER_STAR
+                    let rounded = std.f64.round(st)
+                    if std.f64.abs(st - rounded) < 1e-9 {
+                        .Int { value: rounded.to_i64() }
+                    } else {
+                        .Num { value: st }
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Same as `stars_value`, or `"unrated"` when absent/zero? Note: Python's `stars(...) or "unrated"`
+/// treats `0` and `None` as `"unrated"` on detail views!
+pub fn stars_or_unrated(raw: Option<str>) -> axi_toolkit.toon.Value {
+    let v = stars_value(raw)
+    match v {
+        .Null => .Str { value: "unrated" },
+        .Int { value } => if value == 0i64 { .Str { value: "unrated" } } else { .Int { value } },
+        .Num { value } => if value == 0.0 { .Str { value: "unrated" } } else { .Num { value } },
+        other => move other,
+    }
+}
+
+pub fn parse_stars(raw: str, flag: str) -> f64 fails { axi_toolkit.errors.AxiError } {
+    let parsed = (try std.num.parse_f64(axi_toolkit.pystr.strip(raw))).ok()
+    let value = match parsed {
+        .Some(v) => {
+            if std.f64.is_nan(v) || std.f64.is_infinite(v) {
+                let rep = axi_toolkit.pystr.repr(raw)
+                fail plex_axi.errors.usage(
+                    "$flag needs a rating in stars from 0 to 5, got $rep",
+                    "BAD_RATING",
+                    ["Run the command again with `$flag 4`"],
+                )
+            }
+            v
+        },
+        .None => {
+            let rep = axi_toolkit.pystr.repr(raw)
+            fail plex_axi.errors.usage(
+                "$flag needs a rating in stars from 0 to 5, got $rep",
+                "BAD_RATING",
+                ["Run the command again with `$flag 4`"],
+            )
+        },
+    }
+    if value < 0.0 || value > 5.0 {
+        let g = plex_axi.errors.fmt_g(value)
+        fail plex_axi.errors.usage(
+            "$flag is in stars from 0 to 5, got $g",
+            "BAD_RATING",
+            [
+                "Run the command again with `$flag 4`",
+                "Ratings print in stars too, so a rating read from a result can be passed back",
+            ],
+        )
+    }
+    value
+}
+
+pub struct DescribedFilter {
+    pub field: str
+    pub operator: str
+    pub value: str
+}
+
+pub fn describe_filter(field: str, operator: str, value: str) -> DescribedFilter {
+    DescribedFilter {
+        field: field.clone(),
+        operator: operator.clone(),
+        value: value.clone(),
+    }
+}
+
+pub fn DescribedFilter.to_value(d: DescribedFilter) -> axi_toolkit.toon.Value {
+    .Object {
+        entries: [
+            axi_toolkit.toon.Entry { key: "field", value: .Str { value: d.field.clone() } },
+            axi_toolkit.toon.Entry { key: "operator", value: .Str { value: d.operator.clone() } },
+            axi_toolkit.toon.Entry { key: "value", value: .Str { value: d.value.clone() } },
+        ],
+    }
+}
+
+pub struct RatingPred {
+    pub field: str
+    pub threshold: i64
+    pub described: DescribedFilter
+}
+
+pub fn rating_predicate(libtype: str, value: f64) -> Option<RatingPred> {
+    if value <= 0.0 {
+        return .None
+    }
+    let threshold = std.f64.ceil(value * POINTS_PER_STAR).to_i64() - 1i64
+    let g = plex_axi.errors.fmt_g(value)
+    let plural = if value == 1.0 { "" } else { "s" }
+    let t_str = ""
+    std.text.push_i64(mut t_str, threshold)
+    .Some(RatingPred {
+        field: "$libtype.userRating>>",
+        threshold,
+        described: describe_filter(
+            "$libtype.userRating",
+            RATING_OPERATOR,
+            "$t_str (at least $g star$plural)",
+        ),
+    })
+}
+
+pub fn is_relative_date(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let start: u64 = if s.byte(0u64) == '-' { 1u64 } else { 0u64 }
+    let i = start
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
+        i += 1u64
+    }
+    if i == start {
+        return false
+    }
+    let unit = s[i..s.len()]
+    unit == "s" || unit == "m" || unit == "h" || unit == "d" || unit == "w" || unit == "mon" || unit == "y"
+}
+
+pub fn is_absolute_date(s: str) -> bool {
+    if s.len() != 10u64 {
+        return false
+    }
+    s.byte(4u64) == '-'
+        && s.byte(7u64) == '-'
+        && plex_axi.toolkit.ids.is_ascii_digits(s[0..4])
+        && plex_axi.toolkit.ids.is_ascii_digits(s[5..7])
+        && plex_axi.toolkit.ids.is_ascii_digits(s[8..10])
+}
+
+pub fn parse_relative_date(raw: str, flag: str) -> str fails { axi_toolkit.errors.AxiError } {
+    let value = axi_toolkit.pystr.strip(raw)
+    if is_relative_date(value) {
+        if value.starts_with("-") {
+            return value[1..value.len()].clone()
+        }
+        return value
+    }
+    if is_absolute_date(value) {
+        return value
+    }
+    let rep = axi_toolkit.pystr.repr(raw)
+    fail plex_axi.errors.usage(
+        "$flag needs a period like 30d, 6mon or 2y, or a date as YYYY-MM-DD, got $rep",
+        "BAD_PERIOD",
+        [
+            "Run the command again with `$flag 30d`",
+            "units: s seconds, m minutes, h hours, d days, w weeks, mon months, y years",
+        ],
+    )
+}
+
+pub fn parse_sort(raw: Option<str>, flag: str) -> Option<str> fails { axi_toolkit.errors.AxiError } {
+    let s = match raw {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if s.is_empty() {
+        return .None
+    }
+    let value = axi_toolkit.pystr.strip(s)
+    // rpartition(":")
+    let last_colon: Option<u64> = .None
+    let i = value.len()
+    while i > 0u64 {
+        i -= 1u64
+        if value.byte(i) == ':' {
+            last_colon = .Some(i)
+            break
+        }
+    }
+    let colon = match last_colon {
+        .Some(c) => c,
+        .None => return .Some(move value),
+    }
+    let field = value[0..colon]
+    let direction = value[colon + 1u64..value.len()]
+    if field.is_empty() {
+        let rep = axi_toolkit.pystr.repr(value)
+        fail plex_axi.errors.usage(
+            "$flag needs a field before the direction, got $rep",
+            "BAD_SORT",
+            [
+                "Run the command again with `$flag addedAt:desc`",
+                "Run the same command with a bad field name to see the sorts this server offers",
+            ],
+        )
+    }
+    let lowered = std.text.ascii_lower_str(axi_toolkit.pystr.strip(direction))
+    if lowered != "asc" && lowered != "desc" {
+        let rep = axi_toolkit.pystr.repr(direction)
+        fail plex_axi.errors.usage(
+            "$flag direction must be asc or desc, got $rep",
+            "BAD_SORT",
+            [
+                "Run the command again with `$flag $field:desc`",
+                "The field half is checked against this server; only the direction is fixed",
+            ],
+        )
+    }
+    .Some("$field:$lowered")
+}
+
+/// A predicate tree matching plexapi's `filters` dict (`and`/`or` groups + field predicates).
+pub struct Pred {
+    pub field: str
+    pub values: Vec<str>
+}
+
+pub enum FilterExpr {
+    Empty
+    Single { pred: Pred }
+    And { children: Vec<FilterExpr> }
+    Or { children: Vec<FilterExpr> }
+}
+
+pub fn artist_or_performer(artist_field: str, values: Vec<str>) -> FilterExpr {
+    let v1: Vec<str> = []
+    let v2: Vec<str> = []
+    for v in values {
+        v1.push(v.clone())
+        v2.push(v.clone())
+    }
+    .Or {
+        children: [
+            .Single { pred: Pred { field: artist_field.clone(), values: move v1 } },
+            .Single { pred: Pred { field: PERFORMER_FIELD, values: move v2 } },
+        ],
+    }
+}
+
+pub fn track_artist(album_artist: str, performer: str) -> str {
+    if !performer.is_empty() && performer != album_artist {
+        performer.clone()
+    } else {
+        ""
+    }
+}
+
+pub fn playing_artist(album_artist: str, performer: str) -> str {
+    if !performer.is_empty() {
+        performer.clone()
+    } else {
+        album_artist.clone()
+    }
+}
+
+pub fn performer_honoured(pairs: Vec<(str, str)>, typed: str) -> bool {
+    if pairs.is_empty() {
+        return true
+    }
+    for p in pairs {
+        if plex_axi.toolkit.matching.loosely_matches(typed, p.0)
+            || plex_axi.toolkit.matching.loosely_matches(typed, p.1)
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn nearest_kind(flag: str) -> str {
+    match flag {
+        "artist" => "artist",
+        "album" => "album",
+        _ => "track",
+    }
+}
